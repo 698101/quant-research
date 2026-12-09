@@ -1,0 +1,14 @@
+[project]
+name = "qr"
+version = "0.1.0"
+description = "Research-only quantitative pipeline: point-in-time data, quality checks, backtesting and metrics"
+requires-python = ">=3.11"
+dependencies = ["numpy>=2.3", "pandas>=2.3", "scipy>=1.16"]
+
+[project.optional-dependencies]
+parquet = ["pyarrow>=23"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-p no:cacheprovider"

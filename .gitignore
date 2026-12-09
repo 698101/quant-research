@@ -1,0 +1,8 @@
+# orchestrator state and owner attestations (never commit)
+.orch/
+# owner-supplied market data and local caches
+data/raw/
+data/cache/
+__pycache__/
+*.pyc
+.pytest_cache/
