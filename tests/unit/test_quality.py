@@ -313,3 +313,24 @@ def test_future_defect_does_not_exclude_earlier():
     dec = run(d).apply()
     assert dec.eligible_symbols(CAL.session_close("2020-10-30")) == ["SYN0", "SYN1", "SYN2"]
     assert dec.eligible_symbols(CAL.session_close("2020-11-02")) == ["SYN1"]
+
+
+def test_remaining_checks_non_session_bar_and_action_context():
+    d = synth()
+    b = d.bars.copy()
+    weekend = b.iloc[[0]].assign(symbol="SYN0", date=pd.Timestamp("2020-05-09"),
+                                 available_at=CAL.session_close("2020-05-09"))
+    b = pd.concat([b, weekend], ignore_index=True)
+    extra = pd.DataFrame([
+        {"symbol": "SYN2", "ex_date": pd.Timestamp("2020-12-01"), "kind": "split", "value": 2.0,
+         "available_at": utc("2020-11-20")},                                    # after SYN2's delisting
+        {"symbol": "SYN1", "ex_date": pd.Timestamp("2020-01-02"), "kind": "dividend", "value": 0.1,
+         "available_at": utc("2019-12-20")},                                    # no earlier close exists
+    ])
+    r = assess(b, pd.concat([d.actions, extra], ignore_index=True), d.membership)
+    k = keys(r)
+    assert ("non_session_bar", "SYN0", "2020-05-09") in k
+    assert ("action_outside_membership", "SYN2", "2020-12-01") in k
+    assert ("action_without_prior_close", "SYN1", "2020-01-02") in k
+    tested = {c for c, _, _ in k} | {c for c, _, _ in keys(r, "info")}
+    assert {"non_session_bar", "action_outside_membership", "action_without_prior_close"} <= tested
