@@ -20,6 +20,7 @@ Principles:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 
 import numpy as np
 import pandas as pd
@@ -513,6 +514,52 @@ class QualityDecision:
             counts = self.stops.groupby("check").size().to_dict()
             raise QualityStop(f"{len(self.stops)} findings require a stop: {counts}")
 
+    @cached_property
+    def _index(self) -> dict:
+        """Arrays for fast point-in-time eligibility (computed once; the decision is immutable)."""
+        rep = self.report
+        big = np.iinfo("int64").max
+        out = {}
+        if rep.membership is not None:
+            m = rep.membership
+            out["symbols"] = sorted(set(m["symbol"]) | set(rep.bars["symbol"]))
+            out["m_sym"] = m["symbol"].to_numpy(dtype=object)
+            out["m_start"] = m["start_date"].to_numpy("datetime64[ns]").view("int64")
+            out["m_end"] = np.where(m["end_date"].isna(), big,
+                                    m["end_date"].to_numpy("datetime64[ns]").view("int64"))
+        else:
+            out["symbols"] = sorted(set(rep.bars["symbol"]))
+            seen = rep.bars[rep.bars["available_at"].notna()]
+            first = seen.groupby("symbol")["available_at"].min()
+            out["first_sym"] = first.index.to_numpy(dtype=object)
+            out["first_seen"] = first.dt.tz_convert(None).to_numpy("datetime64[ns]").view("int64")
+        ex = self.exclusions
+        out["x_sym"] = ex["symbol"].to_numpy(dtype=object)
+        out["x_check"] = ex["check"].to_numpy(dtype=object)
+        out["x_start"] = np.where(ex["start"].isna(), big,
+                                  ex["start"].dt.tz_convert(None).to_numpy("datetime64[ns]").view("int64"))
+        out["x_end"] = np.where(ex["end"].isna(), big,
+                                ex["end"].dt.tz_convert(None).to_numpy("datetime64[ns]").view("int64"))
+        return out
+
+    def _state(self, decision_time):
+        t = to_utc_instant(decision_time)
+        ix = self._index
+        if self.report.membership is not None:
+            day = self.report.calendar.local_date(t).value
+            on = (ix["m_start"] <= day) & (day <= ix["m_end"])
+            members = set(ix["m_sym"][on])
+        else:
+            if not self.policy.allow_static_universe:
+                raise UniverseUnknownError("no membership data; pass allow_static_universe=True to accept a "
+                                           "survivorship-biased static universe")
+            members = set(ix["first_sym"][ix["first_seen"] <= t.value])
+        active = (ix["x_start"] <= t.value) & (t.value < ix["x_end"])
+        reasons: dict = {}
+        for sym, check in zip(ix["x_sym"][active], ix["x_check"][active]):
+            reasons.setdefault(sym, set()).add(check)
+        return ix["symbols"], members, reasons
+
     def eligibility(self, decision_time) -> pd.DataFrame:
         """Point-in-time eligibility at `decision_time`, using only findings known by then.
 
@@ -520,31 +567,14 @@ class QualityDecision:
         with no eligible symbol. Missing membership data raises UniverseUnknownError unless the policy allows a
         static universe (labelled `static universe: BIASED`).
         """
-        t = to_utc_instant(decision_time)
-        rep = self.report
-        day = rep.calendar.local_date(t)
-        if rep.membership is not None:
-            m = rep.membership
-            on = (m["start_date"] <= day) & (m["end_date"].isna() | (day <= m["end_date"]))
-            symbols = sorted(set(m["symbol"]) | set(rep.bars["symbol"]))
-            members = set(m.loc[on, "symbol"])
-        else:
-            if not self.policy.allow_static_universe:
-                raise UniverseUnknownError("no membership data; pass allow_static_universe=True to accept a "
-                                           "survivorship-biased static universe")
-            seen = rep.bars[rep.bars["available_at"].notna() & (rep.bars["available_at"] <= t)]
-            symbols = sorted(set(rep.bars["symbol"]))
-            members = set(seen["symbol"])
-        ex = self.exclusions
-        active = ex[(ex["start"] <= t) & (ex["end"].isna() | (t < ex["end"]))]
-        reasons = active.groupby("symbol")["check"].apply(lambda s: ",".join(sorted(set(s)))).to_dict()
+        symbols, members, reasons = self._state(decision_time)
         out = pd.DataFrame({"symbol": pd.Series(symbols, dtype=object)})
         out["member"] = out["symbol"].isin(members)
         out["excluded"] = out["symbol"].isin(reasons.keys())
         out["eligible"] = out["member"] & ~out["excluded"]
-        out["reasons"] = [reasons.get(s, "") for s in out["symbol"]]
+        out["reasons"] = [",".join(sorted(reasons.get(s, ()))) for s in out["symbol"]]
         return out
 
     def eligible_symbols(self, decision_time) -> list[str]:
-        e = self.eligibility(decision_time)
-        return e.loc[e["eligible"], "symbol"].tolist()
+        symbols, members, reasons = self._state(decision_time)
+        return [s for s in symbols if s in members and s not in reasons]

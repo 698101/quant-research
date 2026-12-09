@@ -184,6 +184,87 @@ not extend it.
   - Membership intervals are assumed to come from a point-in-time source; an interval's end is used only for
     dates on or before it.
 
+## Backtesting engine (task 4)
+- **Interface.** The engine is strategy-agnostic and imports no broker code.
+  - `run_backtest(data, targets, config, membership=, quality=, delistings=, target_kind=)`.
+  - `targets` is either:
+    - a frame of complete target portfolios per decision date, as weights (each >= 0, summing to <= 1) or as
+      shares. Absent symbols mean 0; NaN is refused.
+    - a callable receiving a `DecisionContext`: decision time, eligible symbols, positions, cash, value,
+      decision prices, and `view`, a point-in-time `MarketData` view. It returns target weights, or None for
+      no rebalance.
+  - Targets supplied as a precomputed frame are trusted to be point-in-time. The callable interface enforces it
+    structurally, because the view raises `LookAheadError`.
+- **Timeline of each session.**
+  - At the open, in order: splits, then dividends, then delisting settlements, then next-open fills.
+  - At the close: next-close fills, then marking to market and the identity checks.
+  - At the close plus `decision_lag`: the decision.
+  - `execution_time > decision_time` is enforced for every order, and the configuration is rejected if the lag
+    would reach the next execution.
+- **Information rules.**
+  - **Sizing:** target shares = floor_lot(w × V_dec / P_dec).
+    - P_dec is the latest valid raw close with `available_at <= decision_time`, converted to the current share
+      basis.
+    - V_dec is cash plus holdings at those prices.
+  - **Volume cap:** the participation cap applies to the *decision bar's* volume. The execution day's volume,
+    close, high and low are never used for the order or its fill.
+  - **Fill price:** the raw open (or raw close) of the execution session. If that bar is missing or its price is
+    not finite and positive, the order is `unfilled` ("no execution price").
+- **Order handling.**
+  - Sells execute before buys, symbols in sorted order.
+  - Buys that exceed cash, including costs, are scaled down together and rounded down to whole lots. If minimum
+    commissions still leave a shortfall, one lot at a time is removed from the largest buy. Clipped orders are
+    `partial`, with reason `insufficient cash` or `volume cap`.
+  - Remainders are not carried over; the next decision re-targets.
+  - Long-only: no short sales, no leverage, cash never negative.
+- **Costs.**
+  - Per fill:
+    - commission = max(min, per_share × |q| + bps × notional);
+    - half-spread = bps × notional;
+    - slippage = bps × notional;
+    - all three are scaled by `cost_multiplier`.
+  - `run_cost_scenarios` runs 1×, 2× and 3×.
+  - Gross value = net value + cumulative costs. It is the same trades without costs, not a separately optimised
+    run.
+- **Corporate actions.**
+  - **Splits:** shares × r and average cost / r at the ex-date open, so no P&L is created. Pending orders are
+    scaled the way a broker adjusts open orders. Fractional shares created by a split are kept, with no cash in
+    lieu.
+  - **Dividends:** credited once at the ex-date open, on shares held at the prior close and after any same-day
+    split. Shares bought at the ex-date open are not entitled.
+- **Delisting.**
+  - A delisting is identified in one of two ways:
+    - the symbol's last membership interval ends before the data ends and no later bars exist (bars continuing
+      after the end mean an index exit, not a delisting);
+    - an explicit `delistings` table.
+  - The position settles at the open of the first session after the last listed session. The strategy cannot
+    exit earlier on knowledge of the delisting, because eligibility on the last day is still true.
+  - Proceeds are verified proceeds when given. Otherwise `DelistingPolicy` applies:
+    - `last_close` (the frozen-spec default), always recorded as an assumption;
+    - `recovery` with a fraction, where 0 means bankruptcy and total loss.
+  - Without delisting information, a symbol whose bars stop is valued at its last close, and that is flagged as
+    an assumption.
+- **Quality integration.**
+  - Stop findings refuse the run.
+  - At every decision time, symbols that are excluded or not members are ineligible: new buys are `rejected`.
+  - Held ineligible positions are exited at the next execution. This is checked every session, including
+    sessions without new targets. `ineligible_action="hold"` freezes them instead.
+  - A `QualityDecision` computed for other data is refused.
+- **Accounting identities, checked every session.** A violation raises `AccountingError`.
+  - V = cash + holdings.
+  - V − V0 = realised + unrealised + dividends − costs. Realised P&L includes delisting settlements, and average
+    cost excludes transaction costs.
+  - Cash ≥ 0 and shares ≥ 0.
+  - Tests also check that cash equals the initial cash plus all trade, cost, dividend and settlement flows.
+- **Ground truth.**
+  - With zero costs, the daily value change of a held synthetic position equals holdings × (exp(r_t) − 1),
+    including on split and dividend days.
+  - A future-data perturbation test changes every price after a cut date (and the execution day's close and
+    volume). Orders decided up to the cut, trades executed up to the next open, and values up to the cut all
+    remain identical.
+- **Performance.** A monthly rebalance of 50 symbols over 10 years takes about 2 s. Callable strategies that
+  build a view at every decision are slower, because view construction scales with the data size.
+
 ## Known limitations
 - Daily bars only. The calendar is basic.
 - Corporate actions are limited to cash dividends and splits. There are no spin-offs, mergers, rights issues or
@@ -195,3 +276,11 @@ not extend it.
   not calibrated to a specific market.
 - Under out-of-order publication, return-based checks use the date-ordered history. Such data is flagged, and
   point-in-time equivalence is guaranteed only for in-order publication.
+- **Backtester scope:**
+  - Long-only, with no leverage, short sales, borrow or financing costs, and no interest on cash.
+  - Parametric costs only: no market-impact model, queue or order book. Fills are at the open or close with no
+    intraday path.
+  - Integer lots by default. There is no cash in lieu for fractional shares created by splits.
+  - Verified delisting proceeds are credited at the settlement open, although in reality they may arrive later.
+  - Unfilled remainders are not carried over.
+  - Positions with no price available at decision time are left out of V_dec, and this is flagged.
