@@ -118,9 +118,80 @@ not extend it.
   - Within one environment the output is byte-identical.
   - Cross-environment equivalence is checked with `compare_logical(rtol=1e-12)` and a golden-value test.
 
+## Data quality engine (task 3)
+- **Separation of duties.**
+  - `assess()` only reports. It never repairs, interpolates, fills or drops data. `report.bars` is the canonical
+    copy of the input, and each finding's `row` indexes it.
+  - Diagnostics run before strict construction, so duplicates, early availability and missing `available_at`
+    are reported rather than raised. `MarketData` still rejects them.
+- **Severity and cause.**
+  - Severities run from `info` through `warning` and `error` to `critical`.
+  - A large move is not an error by itself:
+    - A move explained by a recorded split or dividend is `info` (`explained_by_corporate_action`).
+    - An unexplained move is `warning` (`unexplained_jump`: suspicious, cause unknown).
+    - Only patterns that markets do not produce are `error`. These are a jump reversed by the next return
+      (`spike_reversal`), and OHLC frozen at the previous close while volume is reported (`stale_prices`).
+  - Frozen prices with zero volume are `no_trading_run` (`warning`): possible illiquidity or a halt, not
+    presumed wrong.
+  - Zero volume on its own is not reported; zero volume with a price change is a `warning`.
+- **Jump threshold.** A jump is |economic log return| > max(0.15, 8 × robust sigma).
+  - The return is computed between consecutive valid closes and adjusted for that day's split ratio and
+    dividend.
+  - The robust sigma is 1.4826 × the median |return| of the trailing 60 returns. It is used once 20 trailing
+    returns exist, and uses trailing data only.
+  - Measured result: 130,450 clean simulated bars (50 symbols, 10 years, 20% annual volatility) produced zero
+    findings.
+- **Expected sessions.**
+  - With membership, these are the calendar sessions inside each membership interval, clipped to the dataset's
+    date coverage. Without membership, they are the sessions between a symbol's first and last bar, which cannot
+    detect missing data before the first bar or after the last.
+  - Calendar holidays are never expected.
+  - If no symbol has data for a session where at least two symbols were expected, one dataset-level
+    `calendar_session_no_data` finding is reported (possibly an unlisted holiday) instead of per-symbol gaps.
+  - Pre-listing and post-delisting periods are outside membership and are not gaps.
+- **Point in time.**
+  - Every point-in-time finding has `known_at`, the earliest instant it was detectable with information
+    available then:
+    - a bar's own `available_at`;
+    - the bar completing a stale run;
+    - the next bar, for a spike reversal;
+    - the first later-session data anywhere, for a missing bar;
+    - the later of the action's and the prior bar's availability, for dividend checks.
+  - Findings that can stop applying have `resolved_at`. Examples are a bar published late (missing until
+    published) and a jump explained by a late-announced action.
+  - Eligibility at t uses only findings with `known_at <= t < resolved_at`.
+  - A test checks that eligibility computed on the full history equals eligibility computed on the data
+    available at t. It probes 37 times under a policy that excludes every point-in-time check.
+  - Retrospective diagnostics need the whole history: `member_without_data`, `action_without_bars`,
+    `membership_non_session`, `calendar_session_no_data` and similar. They have no `known_at`, can stop a run,
+    and are refused as `exclude` policies.
+  - Evidence that a session is overdue comes only from later sessions. Staggered publication times across
+    symbols on the same day are therefore not gaps.
+  - Sequence checks assume each symbol's bars are published in date order. A violation is itself reported as
+    `availability_out_of_order`.
+- **Policies.** `QualityPolicy` maps each check to `stop`, `exclude`, `flag` or `ignore`.
+  - Defaults by severity: critical is stop, error is exclude, warning and info are flag.
+  - `exclude` makes a symbol ineligible from `known_at`, never retroactively. Ineligibility lasts until
+    `resolved_at`, or for `exclude_for_sessions` sessions if set; otherwise it is indefinite.
+  - `QualityDecision.exclusions` is the audit record: finding id, symbol, check, start, end and detail.
+  - `raise_on_stop()` fails closed.
+- **Universe (A5).**
+  - With membership, eligibility uses the interval containing the decision date. Future delistings do not
+    affect earlier dates, delisted symbols remain in history, and a date with no members gives an empty
+    eligible set.
+  - With no membership data, eligibility raises `UniverseUnknownError` unless `allow_static_universe=True`. In
+    that case the report is labelled `static universe: BIASED`.
+  - Membership intervals are assumed to come from a point-in-time source; an interval's end is used only for
+    dates on or before it.
+
 ## Known limitations
 - Daily bars only. The calendar is basic.
 - Corporate actions are limited to cash dividends and splits. There are no spin-offs, mergers, rights issues or
   special distributions.
 - Dividend adjustment uses the last available prior close, even across a data gap. Gaps are flagged by the
   quality report.
+- Quality checks are daily-bar heuristics. A defect that looks like ordinary market behaviour (for example a
+  small wrong price inside the jump threshold) cannot be detected. Thresholds are configurable and documented,
+  not calibrated to a specific market.
+- Under out-of-order publication, return-based checks use the date-ordered history. Such data is flagged, and
+  point-in-time equivalence is guaranteed only for in-order publication.

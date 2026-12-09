@@ -85,13 +85,13 @@ def _dates(s: pd.Series, what, col) -> pd.Series:
     return d
 
 
-def _instants(s: pd.Series, what, col) -> pd.Series:
+def _instants(s: pd.Series, what, col, allow_missing: bool = False) -> pd.Series:
     if not isinstance(s.dtype, pd.DatetimeTZDtype):
         if len(s) == 0:
             return pd.Series([], index=s.index, dtype="datetime64[ns, UTC]")
         raise SchemaError(f"{what}.{col} must be tz-aware timestamps")
     d = s.dt.tz_convert("UTC").astype("datetime64[ns, UTC]")
-    if d.isna().any():
+    if d.isna().any() and not allow_missing:
         raise SchemaError(f"{what}.{col} has missing values (availability must be known)")
     return d
 
@@ -102,17 +102,19 @@ def _floats(s: pd.Series, what, col) -> pd.Series:
     return s.astype("float64")
 
 
-def validate_bars(bars: pd.DataFrame) -> pd.DataFrame:
+def validate_bars(bars: pd.DataFrame, *, allow_missing_availability: bool = False) -> pd.DataFrame:
     """Return a canonical copy of daily bars: exact columns, dtypes, sorted by (symbol, date).
 
     Values are not changed: NaN, non-positive prices and duplicate dates are kept for the quality report.
+    `allow_missing_availability=True` is for diagnostics only (qr.data.quality reports such rows);
+    MarketData always requires availability.
     """
     df = _require_frame(bars, BAR_COLUMNS, "bars")
     df["symbol"] = _symbols(df["symbol"], "bars")
     df["date"] = _dates(df["date"], "bars", "date")
     for col in (*PRICE_FIELDS, "volume"):
         df[col] = _floats(df[col], "bars", col)
-    df["available_at"] = _instants(df["available_at"], "bars", "available_at")
+    df["available_at"] = _instants(df["available_at"], "bars", "available_at", allow_missing_availability)
     return df.sort_values(["symbol", "date"], kind="mergesort").reset_index(drop=True)
 
 
