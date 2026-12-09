@@ -143,6 +143,37 @@ def validate_actions(actions: pd.DataFrame | None) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
+MEMBERSHIP_COLUMNS = ("symbol", "start_date", "end_date")
+
+
+def validate_membership(membership: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Universe membership intervals [start_date, end_date] (inclusive; NaT end = still a member).
+
+    A symbol may have several intervals, but they must not overlap. Sorted by (symbol, start_date).
+    """
+    if membership is None:
+        return None
+    df = _require_frame(membership, MEMBERSHIP_COLUMNS, "membership")
+    df["symbol"] = _symbols(df["symbol"], "membership")
+    df["start_date"] = _dates(df["start_date"], "membership", "start_date")
+    end = df["end_date"]
+    if isinstance(end.dtype, pd.DatetimeTZDtype):
+        raise SchemaError("membership.end_date must be tz-naive session dates")
+    end = pd.to_datetime(end).astype("datetime64[ns]")
+    if (end.notna() & (end != end.dt.normalize())).any():
+        raise SchemaError("membership.end_date must be dates at midnight")
+    df["end_date"] = end
+    if (end.notna() & (end < df["start_date"])).any():
+        raise SchemaError("membership interval ends before it starts")
+    df = df.sort_values(["symbol", "start_date"], kind="mergesort").reset_index(drop=True)
+    same = df["symbol"].eq(df["symbol"].shift())
+    prev_end = df["end_date"].shift()
+    overlap = same & (prev_end.isna() | (df["start_date"] <= prev_end))
+    if overlap.any():
+        raise SchemaError(f"overlapping membership intervals for {df.loc[overlap, 'symbol'].iloc[0]}")
+    return df
+
+
 def availability_at_close(dates, calendar: TradingCalendar, lag: pd.Timedelta = pd.Timedelta(0)) -> pd.DatetimeIndex:
     """`available_at` for bars published `lag` after their session close."""
     if pd.Timedelta(lag) < pd.Timedelta(0):
