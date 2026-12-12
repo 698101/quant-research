@@ -223,9 +223,12 @@ not extend it.
     - half-spread = bps × notional;
     - slippage = bps × notional;
     - all three are scaled by `cost_multiplier`.
-  - `run_cost_scenarios` runs 1×, 2× and 3×.
-  - Gross value = net value + cumulative costs. It is the same trades without costs, not a separately optimised
-    run.
+  - `run_cost_scenarios` runs 0×, 1×, 2× and 3× as independent full simulations from the initial cash.
+  - `cost_addback_value` = net value + cumulative costs. This is accounting attribution, not a cost-free
+    portfolio. The gross portfolio is the 0× simulation (see "Performance metrics").
+- **Amended in task 5.** `gross_value` was renamed `cost_addback_value`, and the misleading `gross_return` was
+  removed. 0× joined the default scenarios. Turnover, exposure and returns with a zero denominator (after a
+  complete capital loss) are NaN instead of 0. Fills, sizing and accounting are unchanged.
 - **Corporate actions.**
   - **Splits:** shares × r and average cost / r at the ex-date open, so no P&L is created. Pending orders are
     scaled the way a broker adjusts open orders. Fractional shares created by a split are kept, with no cash in
@@ -265,6 +268,57 @@ not extend it.
 - **Performance.** A monthly rebalance of 50 symbols over 10 years takes about 2 s. Callable strategies that
   build a view at every decision are slower, because view construction scales with the data size.
 
+## Performance metrics (task 5)
+- **Notation.** V_0 is the initial capital, V_t the portfolio value after period t, n the number of return
+  periods, P `periods_per_year` (default 252), and r_t = V_t / V_{t−1} − 1 the simple return.
+- **Backtest sample.** No trade can execute in the first session, so its closing value is the initial capital and
+  serves as V_0. The n = D − 1 return periods are sessions 2 to D.
+
+| Metric | Formula | Undefined (NaN) when |
+|---|---|---|
+| Total return (geometric) | V_n / V_0 − 1 = ∏(1 + r_t) − 1 | n = 0 |
+| CAGR (geometric) | (V_n / V_0)^(1/years) − 1; −1 after a complete loss | n = 0, or too large to represent |
+| Annualised mean return (arithmetic) | mean(r_t) × P | n = 0 |
+| Annualised volatility | std(r_t, ddof = 1) × √P; zero is a valid value | n < 2 |
+| Sharpe | mean(r_t − f_t) / std(r_t − f_t, ddof = 1) × √P | n < 2, or zero volatility of excess returns |
+| Downside deviation | √(mean over all n of min(r_t − m_t, 0)²) × √P | n = 0 |
+| Sortino | mean(r_t − m_t) / per-period downside deviation × √P | n < 2, or zero downside deviation |
+| Maximum drawdown | max_t (1 − E_t / max_{s ≤ t} E_s), a positive fraction | n = 0 |
+| Calmar | CAGR / maximum drawdown, over the whole sample | no drawdown |
+| Turnover, two-way | Σ_t (buys_t + sells_t) / V_{t−1}, divided by years; one-way is half | n = 0 |
+| Exposure | mean over periods of holdings_t / V_t at the close; periods ending with V = 0 excluded | no period ends with capital |
+| Time in market | share of periods that end with holdings > 0 | n = 0 |
+| Hit rate | periods with r_t > 0, divided by periods with r_t ≠ 0 | no non-zero returns |
+| Hit rate, all periods | periods with r_t > 0, divided by n | n = 0 |
+
+- **Annualisation.** years = n / P by default. `time_basis="calendar"` uses the elapsed days between V_0 and V_n
+  divided by 365.25, and affects CAGR, Calmar and turnover. Volatility, Sharpe and Sortino always scale with P,
+  which assumes serially uncorrelated returns.
+- **Rates.** The risk-free rate f and the minimum acceptable return m are annual effective rates, converted with
+  (1 + R)^(1/P) − 1. A per-period Series with exactly the returns' index can be given instead. Both default to 0.
+- **Drawdowns.**
+  - E starts at the initial capital, so a loss in the first period counts.
+  - An episode runs from the peak to the first period back at that peak (relative tolerance 1e-12).
+  - If the peak is not regained, the episode is marked unrecovered, its duration runs to the last observation, and
+    the time to recovery is undefined.
+  - The report gives the deepest episode, the longest episode and the current drawdown. All episodes are in
+    `MetricsReport.drawdowns`.
+- **Undefined values.** They are NaN, never 0 or infinity. `MetricsReport.undefined` gives the reason for each.
+  A dispersion of at most 1e-12 per period counts as zero, because rounding makes constant returns differ slightly.
+- **Complete loss.** Total return and CAGR are −1 and the maximum drawdown is 1. Return statistics use the periods
+  up to and including the loss, because later returns are 0/0.
+- **Invalid input raises `MetricsInputError`.** This covers missing or non-finite observations, negative values,
+  returns below −100%, unordered dates, misaligned rate series, and values that recover from zero. With `calendar=`,
+  a dropped session also raises. Without it, a sample of 90 days or more whose average frequency differs from P by
+  more than 25% gets a note.
+- **Three views of costs (`gross_net_report`).**
+  - **Net:** the 1× simulation. This is the portfolio that was actually simulated with costs.
+  - **Gross:** the 0× simulation. Cash, share counts and compounding follow its own path.
+  - **Attribution:** (V_n + C_n) / V_0 − 1 adds the costs back to the net run. `path_dependence` is the simulated
+    gross return minus this figure.
+  - `cost_sensitivity` tabulates all scenarios and the drag of each against 0×. Net return usually falls as the
+    multiplier rises, but this is not guaranteed: whole-lot rounding and different fills can reverse small gaps.
+
 ## Known limitations
 - Daily bars only. The calendar is basic.
 - Corporate actions are limited to cash dividends and splits. There are no spin-offs, mergers, rights issues or
@@ -284,3 +338,11 @@ not extend it.
   - Verified delisting proceeds are credited at the settlement open, although in reality they may arrive later.
   - Unfilled remainders are not carried over.
   - Positions with no price available at decision time are left out of V_dec, and this is flagged.
+- **Metrics scope:**
+  - Flat sessions before the first trade count as observations. They pull volatility, exposure and CAGR towards zero, so
+    strategies with different warm-up periods should be compared over the same active window.
+  - Hit rate is per period, not per trade.
+  - Sharpe and Sortino are point estimates with no correction for autocorrelation, sample length or the number of
+    strategies tried. They must not be used to rank many discovered strategies before milestone 1B adds the
+    deflated Sharpe, confidence intervals and out-of-sample controls.
+  - Calmar uses the whole sample, not the conventional 36 months.

@@ -156,7 +156,10 @@ Strategy = Callable[[DecisionContext], "Mapping[str, float] | pd.Series | None"]
 
 @dataclass(frozen=True)
 class BacktestResult:
-    daily: pd.DataFrame          # per session: value, gross_value, cash, costs, dividends, P&L, turnover, exposure
+    # daily, per session: value, cost_addback_value, cash, holdings, costs, dividends, P&L, turnover, exposure,
+    # net_return. cost_addback_value = value + cumulative costs is an accounting attribution, NOT a cost-free
+    # portfolio; the zero-cost portfolio is an independent simulation (run_cost_scenarios, multiplier 0).
+    daily: pd.DataFrame
     positions: pd.DataFrame      # shares held at each close (session x symbol)
     orders: pd.DataFrame         # every order with decision_time, execution_time, status and reason
     trades: pd.DataFrame         # every fill with raw price and cost breakdown
@@ -399,12 +402,13 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
         holdings = float(np.sum(np.where(held, shares * last_mark, 0.0)))
         value = cash + holdings
         unreal = check_identity(i, value, holdings)
-        daily.append({"date": sessions[i], "value": value, "gross_value": value + costs, "cash": cash,
+        # Ratios with a zero denominator (only possible after a complete capital loss) are undefined: NaN.
+        daily.append({"date": sessions[i], "value": value, "cost_addback_value": value + costs, "cash": cash,
                       "holdings": holdings, "cum_costs": costs, "cum_dividends": dividends,
                       "realized_pnl": realized, "unrealized_pnl": unreal, "traded_notional": day_notional,
-                      "turnover": day_notional / prev_value if prev_value > 0 else 0.0,
-                      "gross_exposure": holdings / value if value > 0 else 0.0,
-                      "net_exposure": holdings / value if value > 0 else 0.0,
+                      "turnover": day_notional / prev_value if prev_value > 0 else np.nan,
+                      "gross_exposure": holdings / value if value > 0 else np.nan,
+                      "net_exposure": holdings / value if value > 0 else np.nan,
                       "stale_positions": int(stale.sum())})
         if stale.any():
             assumptions.add("held positions valued at their last available close on days without a valid close")
@@ -456,10 +460,9 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
             pending = []
 
     daily_df = pd.DataFrame(daily).set_index("date")
-    daily_df["net_return"] = daily_df["value"].pct_change()
-    daily_df.loc[daily_df.index[0], "net_return"] = daily_df["value"].iloc[0] / cfg.initial_cash - 1
-    daily_df["gross_return"] = daily_df["gross_value"].pct_change()
-    daily_df.loc[daily_df.index[0], "gross_return"] = daily_df["gross_value"].iloc[0] / cfg.initial_cash - 1
+    prev = np.concatenate([[cfg.initial_cash], daily_df["value"].to_numpy()[:-1]])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        daily_df["net_return"] = np.where(prev > 0, daily_df["value"].to_numpy() / prev - 1, np.nan)
     positions = pd.DataFrame(np.array(pos_rows), index=sessions, columns=symbols)
     return BacktestResult(daily=daily_df, positions=positions, orders=_frame(orders, ORDER_COLUMNS),
                           trades=_frame(trades, TRADE_COLUMNS), events=_frame(events, EVENT_COLUMNS),
@@ -644,8 +647,12 @@ def _execute(pending, price_row, has_bar, t_exec, cfg, symbols, shares, avg_cost
 
 
 def run_cost_scenarios(data: MarketData, targets, config: BacktestConfig | None = None,
-                       multipliers=(1.0, 2.0, 3.0), **kwargs) -> dict:
-    """The same backtest with transaction costs scaled by each multiplier (A6 cost sensitivity)."""
+                       multipliers=(0.0, 1.0, 2.0, 3.0), **kwargs) -> dict:
+    """Independent full re-simulations with transaction costs scaled by each multiplier (A6 cost sensitivity).
+
+    Each scenario starts from the initial cash, so cash, position sizes, cash-constrained fills and compounding
+    follow that scenario's own cost path. Multiplier 0 is the zero-cost (gross) portfolio.
+    """
     cfg = config or BacktestConfig()
     from dataclasses import replace
     return {m: run_backtest(data, targets, replace(cfg, cost_multiplier=float(m)), **kwargs) for m in multipliers}

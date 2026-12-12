@@ -128,7 +128,7 @@ def test_commission_spread_and_slippage():
     t = r.trades.iloc[0]
     assert t["quantity"] == 199.0 and t["total_cost"] == pytest.approx(19_900 * 18 / 1e4)
     assert r.daily["cash"].iloc[1] == pytest.approx(20_000 - 19_900 - 35.82)
-    assert value(r, 1) == pytest.approx(20_000 - 35.82) and r.daily["gross_value"].iloc[1] == pytest.approx(20_000)
+    assert value(r, 1) == pytest.approx(20_000 - 35.82) and r.daily["cost_addback_value"].iloc[1] == pytest.approx(20_000)
 
 
 def test_per_share_commission_with_minimum():
@@ -152,7 +152,7 @@ def test_cost_scenarios_scale_costs_exactly():
         assert res[m].daily["cum_costs"].iloc[-1] == pytest.approx(m * base)
         drop = res[1.0].daily["value"].iloc[-1] - res[m].daily["value"].iloc[-1]
         assert drop == pytest.approx((m - 1) * base)  # identical trades: net value falls by the extra cost
-        pd.testing.assert_series_equal(res[m].daily["gross_value"], res[1.0].daily["gross_value"])
+        pd.testing.assert_series_equal(res[m].daily["cost_addback_value"], res[1.0].daily["cost_addback_value"])
 
 
 # ----------------------------------------------------------------------------------------------- cash and fills
@@ -423,7 +423,7 @@ def test_accounting_identities_hold_throughout():
     np.testing.assert_allclose(x["value"], x["cash"] + x["holdings"], rtol=1e-12)
     np.testing.assert_allclose(x["value"] - 1e6, x["realized_pnl"] + x["unrealized_pnl"] + x["cum_dividends"]
                                - x["cum_costs"], rtol=0, atol=1e-6)
-    np.testing.assert_allclose(x["gross_value"] - x["value"], x["cum_costs"], rtol=1e-12)
+    np.testing.assert_allclose(x["cost_addback_value"] - x["value"], x["cum_costs"], rtol=1e-12)
     assert (x["cash"] >= 0).all() and (r.positions >= 0).all().all()
     # cash conservation: initial - buys + sells - costs + dividends + delisting proceeds
     t = r.trades
