@@ -5,7 +5,8 @@ with realistic costs, and performance metrics. It is the foundation of a planned
 platform ("AI hedge fund").
 
 > **Status: not approved for research use.** The independent audit of Milestone 1A returned **NO-GO / NOT APPROVED**
-> with 18 confirmed findings (1 critical, 9 high). Do not use results from this code to rank strategies or to make
+> with 18 confirmed findings (1 critical, 9 high). All 18 have been corrected by the implementer, but the corrections
+> have **not been independently reviewed yet**. Do not use results from this code to rank strategies or to make
 > investment decisions. There is no strategy, no broker connection and no live trading here. All data is synthetic.
 
 ## Vision
@@ -39,6 +40,7 @@ The two are independent. `quant-research` does not import the orchestrator, and 
 | `qr/data/sources.py` | `PriceSource` interface, strict CSV source, synthetic data generator, verified cache |
 | `qr/data/quality.py` | Data-quality findings, exclusion policies, point-in-time eligibility, universe membership |
 | `qr/backtest/engine.py` | Daily long-only backtester: raw-price fills, splits, dividends, delistings, cost scenarios |
+| `qr/backtest/invariance.py` | Replay check: later records must not change earlier results |
 | `qr/metrics.py` | Return, risk, drawdown, turnover and cost metrics |
 
 **Planned, nothing written yet:** train/validation/out-of-sample locks, walk-forward, deflated Sharpe, placebo and
@@ -50,9 +52,9 @@ integration, paper first (later, not authorised). See [docs/ROADMAP.md](docs/ROA
 ```
 qr/
   data/        calendar.py  model.py  sources.py  quality.py
-  backtest/    engine.py
+  backtest/    engine.py  invariance.py
   metrics.py
-tests/unit/    one test module per implementation module
+tests/unit/    one test module per implementation module, audit regressions, invariance tests
 docs/
   QUANT_MILESTONE_1.md         frozen acceptance criteria A1-A8
   objective_1a.txt             original objective text
@@ -60,7 +62,10 @@ docs/
   PROGRESS.md                  current status and who is working on what
   AUDIT_1A_131ed61.md          independent audit report (do not edit)
   audit/131ed61/               audit evidence: scripts, outputs, synthetic snapshots
+  REMEDIATION_1A_131ed61.md    correction, evidence and limits for each finding
   CODEX_AUDIT_PROMPT_1A.md     the prompt given to the auditor
+  CODEX_REREVIEW_PROMPT_1A.md  the prompt for the pending re-review
+  HISTORY_MAP.md               original to published commit hashes
   ROADMAP.md                   stages and architectural constraints
 ```
 
@@ -78,18 +83,20 @@ python -m pip install -e ".[parquet]" pytest
 python -m pytest -q
 ```
 
-No API key, account, paid service or market data is needed. The audited commit was tested with Python 3.13, pandas
-3.1, numpy 2.5 on Windows and Python 3.14, pandas 2.3, numpy 2.3 on Ubuntu (WSL): 144 tests pass on both. Code must
-keep working on both pandas 2.3 and 3.x. Passing tests did not prevent the audit findings below.
+No API key, account, paid service or market data is needed. The code is tested with Python 3.13, pandas
+3.1, numpy 2.5 on Windows and Python 3.14, pandas 2.3, numpy 2.3 on Ubuntu (WSL). The current 267 tests pass on both
+(two are skipped on Windows without permission to create links). Code must keep working on pandas 2.3 and 3.x. Passing
+tests did not prevent the audit findings below.
 
 Your own CSV data goes into `data/raw/`, which Git ignores. Never commit market data: most vendor licences forbid
 redistribution.
 
-## Outstanding audit findings
+## Audit findings
 
 Full report: [docs/AUDIT_1A_131ed61.md](docs/AUDIT_1A_131ed61.md). It cites original commit hashes; [docs/HISTORY_MAP.md](docs/HISTORY_MAP.md)
 maps them to the published ones. "Criterion" refers to
-[docs/QUANT_MILESTONE_1.md](docs/QUANT_MILESTONE_1.md). **All 18 are open** in the published code.
+[docs/QUANT_MILESTONE_1.md](docs/QUANT_MILESTONE_1.md). **All 18 are corrected but not yet
+independently confirmed**: see [docs/REMEDIATION_1A_131ed61.md](docs/REMEDIATION_1A_131ed61.md) for corrections and limits.
 
 | ID | Severity | Criterion | Finding |
 |---|---|---|---|
@@ -112,8 +119,8 @@ maps them to the published ones. "Criterion" refers to
 | F18 | Medium | A7 | Same synthetic cache key, different exact content across environments |
 | F11 | Low | sources | CSV accepts a trailing newline in a number |
 
-**The owner is already fixing these** in `qr/` and will publish them on their own branch with regression tests and a
-finding-by-finding matrix. Please do not start a parallel fix; see [docs/PROGRESS.md](docs/PROGRESS.md).
+The next step is an independent re-review of one exact commit. Please do not change `qr/` or `tests/unit/` until it is
+done; see [docs/PROGRESS.md](docs/PROGRESS.md) for useful work in the meantime.
 
 ## How Claude and Codex are used
 

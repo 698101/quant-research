@@ -6,43 +6,59 @@ and returns target weights. It produces a fully audited `BacktestResult`.
 
 Timeline of each session i (instants in UTC):
   open(i)   1. splits with ex_date i: shares x ratio, average cost / ratio (no P&L)
-            2. dividends with ex_date i: cash += shares (after a same-day split) x D, once
-            3. delisting settlements due at i (the first session after the last listed session)
+            2. dividends with ex_date i: cash += shares (after a same-day split) x D, once. A dividend announced only
+               after the ex-date open is booked at the first session open after its announcement
+            3. delisting settlements (see DelistingPolicy)
             4. execution of orders decided at session i-1, if `execution="next_open"`
   close(i)  5. execution of orders decided at session i-1, if `execution="next_close"`
             6. mark to market at raw closes; accounting identity verified
-  close(i) + decision_lag
+  close(i) + decision_lag (always before open(i+1))
             7. decision: targets become orders for session i+1
 
 Information rules:
-- Decisions see only bars with available_at <= decision_time. They use the latest such raw close in the current
-  share basis, quality eligibility at decision_time and membership on that date.
+- Central invariant: the ledger of session i (fills, cash, positions, marks, settlements) is a function of records
+  published by open(i+1), its evidence deadline. Records published later can neither change nor confirm it.
+  `qr.backtest.invariance` tests this by re-running on truncated data.
+- Decisions see only records with available_at <= decision_time. They use the latest such coherent raw close in the
+  share basis known then, quality eligibility at decision_time and membership on that date.
+- A strategy receives a detached copy of the knowable records and no reference to the dataset. This prevents
+  accidental look-ahead. It does not contain hostile Python code, which could inspect the process. Untrusted
+  strategies need a separate process that only ever receives the detached context.
 - The execution day's close, volume, high and low are never used to decide or size an order. The volume cap uses
-  the decision bar's volume.
+  the decision bar's volume. They do decide, afterwards, whether a fill can have happened at all: a missing,
+  incoherent or zero-volume record is no evidence of a trade, so the order stays unfilled whatever the quality
+  policy says about the record. Suspicious but coherent prices remain executable.
+- A split announced only after its ex-date open makes the share count unobservable. The run is refused if a position
+  or an order is affected (UnobservableActionError).
 - Fills and valuation use raw prices. Adjusted prices are available to strategies only through `ctx.view`.
 
 Order handling (deterministic): sells execute before buys, symbols in sorted order. An order is cancelled
-(`unfilled`) if the execution bar is missing or its price is not finite and positive. It is clipped (`partial`)
+(`unfilled`) if the execution record is missing or inadmissible. It is clipped (`partial`)
 by the volume cap or by available cash. Unfilled remainders are not carried over; the next decision re-targets.
 Long-only, no leverage and no negative cash in this milestone.
 """
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+import types
+from dataclasses import dataclass, replace
 from typing import Callable, Mapping
 
 import numpy as np
 import pandas as pd
 
-from ..data.calendar import to_session_date
+from ..data.calendar import to_session_date, to_utc_instant
 from ..data.model import MarketData, PointInTimeView, validate_membership
 from ..data.quality import QualityDecision, QualityPolicy, assess
-from ..data.sources import content_fingerprint
+from ..data.sources import calendar_descriptor, canonical_json, content_fingerprint, sha256_bytes
 
 
 class BacktestError(ValueError):
     """Invalid inputs or configuration."""
+
+
+class UnobservableActionError(BacktestError):
+    """A corporate action unknown at its effective time would change the share basis of a position or an order."""
 
 
 class AccountingError(AssertionError):
@@ -53,14 +69,26 @@ class AccountingError(AssertionError):
 
 @dataclass(frozen=True)
 class DelistingPolicy:
-    """Proceeds per share for a delisted position without verified proceeds.
+    """How a position in a delisted security is closed.
 
-    method="last_close":  the last valid raw close (the frozen milestone assumption; always flagged as assumed)
-    method="recovery":    recovery_fraction x the last valid raw close (0.0 = bankruptcy, total loss)
-    Verified proceeds supplied in `delistings` always take precedence and are not flagged.
+    Evidence. An explicit `delistings` row settles at the first session open after `last_date` at which the row is
+    known (`available_at`). With `infer_from_membership`, a held symbol whose membership has ended and which has no
+    record for the current session by its evidence deadline is *presumed* delisted at that session. Later records
+    never undo a settlement. At that time a vendor gap right after an index exit cannot be told from a delisting, so
+    presumptions are always reported as assumptions. infer_from_membership=False requires explicit evidence; the
+    position then stays at its last mark until it trades.
+
+    Proceeds per share without verified proceeds:
+      method="last_close":  the last coherent raw close (the frozen milestone assumption)
+      method="recovery":    recovery_fraction x that close (0.0 = bankruptcy, total loss)
+    unverified="cash" books this estimate as cash (the frozen milestone convention; always flagged).
+    unverified="claim" keeps it as a non-spendable, non-tradable claim marked at the estimate until verified proceeds
+    are known. Verified proceeds that become known after an estimate was booked as cash are applied as a true-up.
     """
     method: str = "last_close"
     recovery_fraction: float = 1.0
+    infer_from_membership: bool = True
+    unverified: str = "cash"
 
     def __post_init__(self):
         if self.method not in ("last_close", "recovery"):
@@ -69,6 +97,8 @@ class DelistingPolicy:
             raise BacktestError("recovery_fraction must be in [0, 1]")
         if self.method == "last_close" and self.recovery_fraction != 1.0:
             raise BacktestError("recovery_fraction applies only to method='recovery'")
+        if self.unverified not in ("cash", "claim"):
+            raise BacktestError("unverified must be 'cash' or 'claim'")
 
     def proceeds(self, last_close: float) -> float:
         return last_close * (1.0 if self.method == "last_close" else self.recovery_fraction)
@@ -131,22 +161,15 @@ class BacktestConfig:
 
 @dataclass
 class DecisionContext:
-    """Everything a strategy may use at a decision. `view` is the point-in-time market data view."""
+    """Everything a strategy may use at a decision. All members are detached copies; none refers to the full data."""
     date: pd.Timestamp
     decision_time: pd.Timestamp
     eligible: tuple
     positions: dict          # symbol -> shares currently held (current share basis)
     cash: float
-    value: float             # portfolio value at decision prices
-    prices: dict             # symbol -> latest raw close available at decision_time (current share basis)
-    _data: MarketData = field(repr=False, default=None)
-    _view: PointInTimeView | None = field(repr=False, default=None)
-
-    @property
-    def view(self) -> PointInTimeView:
-        if self._view is None:
-            self._view = self._data.as_of(self.decision_time)
-        return self._view
+    value: float             # tradable portfolio value at decision prices
+    prices: dict             # symbol -> latest raw close available at decision_time (share basis known then)
+    view: PointInTimeView    # bars, adjusted bars and corporate actions knowable at decision_time
 
 
 Strategy = Callable[[DecisionContext], "Mapping[str, float] | pd.Series | None"]
@@ -167,6 +190,9 @@ class BacktestResult:
     assumptions: tuple           # assumptions that affect the result and must be reported
     config: BacktestConfig
     survivorship: str
+    marks: pd.DataFrame          # per held position and session: shares, average cost, mark, its source and status
+    unsettled: pd.DataFrame      # items still open at the end of the sample (delistings, dividends, claims)
+    identity: dict               # digests of data, quality, calendar, configuration and targets, for comparability
 
 
 # =========================================================================== engine
@@ -179,6 +205,10 @@ def _floor_lot(x: float, lot: float) -> float:
 
 def _valid(p) -> bool:
     return bool(np.isfinite(p) and p > 0)
+
+
+def _ns(instants: pd.DatetimeIndex) -> np.ndarray:
+    return instants.tz_convert(None).to_numpy("datetime64[ns]").view("int64")
 
 
 class _Market:
@@ -195,6 +225,8 @@ class _Market:
                                 f"{off.iloc[0]['date'].date()}); fix the calendar or remove them explicitly")
         shape = (len(sessions), len(symbols))
         self.open = np.full(shape, np.nan)
+        self.high = np.full(shape, np.nan)
+        self.low = np.full(shape, np.nan)
         self.close = np.full(shape, np.nan)
         self.volume = np.full(shape, np.nan)
         self.avail = np.full(shape, np.iinfo("int64").max, dtype="int64")
@@ -202,12 +234,16 @@ class _Market:
         r = bars["date"].map(pos).to_numpy()
         c = bars["symbol"].map(col).to_numpy()
         self.open[r, c] = bars["open"].to_numpy()
+        self.high[r, c] = bars["high"].to_numpy()
+        self.low[r, c] = bars["low"].to_numpy()
         self.close[r, c] = bars["close"].to_numpy()
         self.volume[r, c] = bars["volume"].to_numpy()
         self.avail[r, c] = bars["available_at"].dt.tz_convert(None).to_numpy("datetime64[ns]").view("int64")
         self.has_bar[r, c] = True
         self.split = np.ones(shape)
         self.dividend = np.zeros(shape)
+        self.split_avail = np.full(shape, np.iinfo("int64").max, dtype="int64")
+        self.dividend_avail = np.full(shape, np.iinfo("int64").max, dtype="int64")
         for a in actions.itertuples():
             if a.symbol not in col or a.ex_date < sessions[0] or a.ex_date > sessions[-1]:
                 continue
@@ -215,60 +251,98 @@ class _Market:
                 raise BacktestError(f"corporate action {a.symbol} {a.kind} ex_date {a.ex_date.date()} is not a session")
             if a.kind == "split":
                 self.split[pos[a.ex_date], col[a.symbol]] = a.value
+                self.split_avail[pos[a.ex_date], col[a.symbol]] = a.available_at.value
             else:
                 self.dividend[pos[a.ex_date], col[a.symbol]] = a.value
-        self.basis = np.cumprod(self.split, axis=0)  # share-basis factor; price_j in basis i = price_j / (b_i / b_j)
+                self.dividend_avail[pos[a.ex_date], col[a.symbol]] = a.available_at.value
+        # evidence deadline of each session: the next session's open
+        self.deadline = _ns(data.calendar.session_opens([*sessions[1:], data.calendar.next_session(sessions[-1])]))
+        ohlc = np.stack([self.open, self.high, self.low, self.close])
+        with np.errstate(invalid="ignore"):
+            self.coherent = ((np.isfinite(ohlc) & (ohlc > 0)).all(axis=0)
+                             & (self.low <= np.minimum(self.open, self.close))
+                             & (np.maximum(self.open, self.close) <= self.high))
+        self.published = self.has_bar & (self.avail <= self.deadline[:, None])
+        self.markable = self.published & self.coherent
+        self.tradable = self.markable & np.isfinite(self.volume) & (self.volume > 0)
+
+    def refusal(self, i: int, s: int, price: float) -> str:
+        """Why the record of session i is no evidence that an order in s could trade ('' if it is)."""
+        if self.tradable[i, s]:
+            return ""
+        if not self.published[i, s] or not _valid(price):
+            return "no execution price"
+        if not self.coherent[i, s]:
+            return "inadmissible execution record: incoherent prices"
+        return "no trading: zero volume" if self.volume[i, s] == 0 else \
+            "inadmissible execution record: invalid volume"
 
     def decision_price(self, i: int, s: int, t_ns: int):
-        """Latest valid raw close available at t (row <= i), converted to the share basis of session i,
-        with its volume in the same basis. Returns (price, volume) or (nan, nan)."""
+        """Latest coherent raw close available at t (row <= i) and its volume, converted to the share basis of
+        session i through the splits announced by t. Returns (price, volume) or (nan, nan)."""
+        f = 1.0
         for j in range(i, -1, -1):
-            if self.has_bar[j, s] and self.avail[j, s] <= t_ns and _valid(self.close[j, s]):
-                f = self.basis[i, s] / self.basis[j, s]
+            if self.coherent[j, s] and self.avail[j, s] <= t_ns:
                 return self.close[j, s] / f, self.volume[j, s] * f
+            if self.split[j, s] != 1.0 and self.split_avail[j, s] <= t_ns:
+                f *= self.split[j, s]
         return np.nan, np.nan
 
 
-def _delisting_schedule(symbols, sessions, membership, delistings, market: _Market) -> dict:
-    """symbol index -> (settlement session index, verified proceeds or None, last session index)."""
-    col = {s: j for j, s in enumerate(symbols)}
+def _explicit_delistings(delistings, sessions, opens_ns, col, market: _Market) -> dict:
+    """symbol index -> dict(last, due, proceeds or None, dated). `due` is the first session open after the last session
+    at which the row is known (it may lie beyond the sample)."""
+    out: dict = {}
+    if delistings is None:
+        return out
+    need = {"symbol", "last_date", "proceeds_per_share"}
+    if not need <= set(delistings.columns) <= need | {"available_at"}:
+        raise BacktestError(f"delistings columns must be {sorted(need)}, optionally with available_at")
     pos = {d: i for i, d in enumerate(sessions)}
-    out = {}
-    if membership is not None:
-        for sym, rows in membership.groupby("symbol", sort=True):
-            if sym not in col:
-                continue
-            last = rows.iloc[-1]
-            if pd.isna(last["end_date"]) or last["end_date"] >= sessions[-1]:
-                continue
-            end = last["end_date"]
-            li = int(np.searchsorted(sessions, end, side="right")) - 1
-            if li < 0 or market.has_bar[li + 1:, col[sym]].any():
-                continue  # bars continue after the membership end: an index exit, not a delisting
-            out[col[sym]] = (li + 1, None, li)
-    if delistings is not None:
-        need = {"symbol", "last_date", "proceeds_per_share"}
-        if set(delistings.columns) != need:
-            raise BacktestError(f"delistings columns must be {sorted(need)}")
-        for r in delistings.itertuples():
-            if r.symbol not in col:
-                continue
-            last_date = to_session_date(r.last_date)
-            if last_date not in pos:
-                raise BacktestError(f"delisting last_date {last_date.date()} is not a session")
-            proceeds = None if pd.isna(r.proceeds_per_share) else float(r.proceeds_per_share)
-            if proceeds is not None and not (math.isfinite(proceeds) and proceeds >= 0):
-                raise BacktestError("verified proceeds_per_share must be finite and non-negative")
-            li = pos[last_date]
-            if market.has_bar[li + 1:, col[r.symbol]].any():
-                raise BacktestError(f"{r.symbol} has bars after its delisting date {last_date.date()}")
-            out[col[r.symbol]] = (li + 1, proceeds, li)
+    dated = "available_at" in delistings.columns
+    for r in delistings.itertuples():
+        if r.symbol not in col:
+            continue
+        s, last_date = col[r.symbol], to_session_date(r.last_date)
+        if s in out:
+            raise BacktestError(f"more than one delisting for {r.symbol}")
+        if last_date not in pos:
+            raise BacktestError(f"delisting last_date {last_date.date()} is not a session")
+        proceeds = None if pd.isna(r.proceeds_per_share) else float(r.proceeds_per_share)
+        if proceeds is not None and not (math.isfinite(proceeds) and proceeds >= 0):
+            raise BacktestError("verified proceeds_per_share must be finite and non-negative")
+        last = pos[last_date]
+        if market.has_bar[last + 1:, s].any():
+            raise BacktestError(f"{r.symbol} has bars after its delisting date {last_date.date()}")
+        known = to_utc_instant(r.available_at).value if dated else np.iinfo("int64").min
+        due = max(last + 1, int(np.searchsorted(opens_ns, known, side="left")))
+        out[s] = {"last": last, "due": due, "proceeds": proceeds, "dated": dated}
     return out
 
 
+def _membership_matrices(membership, sessions, symbols) -> tuple[np.ndarray, np.ndarray]:
+    """(member on session i, index of the last session of the latest interval that ended before session i, or -1)."""
+    member = np.ones((len(sessions), len(symbols)), dtype=bool)
+    ended = np.full((len(sessions), len(symbols)), -1)
+    if membership is not None:
+        member[:] = False
+        col = {s: j for j, s in enumerate(symbols)}
+        for r in membership.itertuples():
+            on = np.asarray(sessions >= r.start_date)
+            if not pd.isna(r.end_date):
+                over = np.asarray(sessions > r.end_date)
+                on &= ~over
+                ended[over, col[r.symbol]] = int(np.searchsorted(sessions, r.end_date, side="right")) - 1
+            member[on, col[r.symbol]] = True
+    return member, ended
+
+
+# =========================================================================== engine
+
 def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None, *,
                  membership: pd.DataFrame | None = None, quality: QualityDecision | None = None,
-                 delistings: pd.DataFrame | None = None, target_kind: str = "weights") -> BacktestResult:
+                 delistings: pd.DataFrame | None = None, target_kind: str = "weights",
+                 _strategy_id: str | None = None) -> BacktestResult:
     """Run a daily backtest.
 
     targets: a DataFrame (index: decision session dates; columns: symbols; one row = the complete target
@@ -277,7 +351,10 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
              weights (or None for no rebalance) for each session.
     quality: a QualityDecision for exactly this data. If omitted, the data is assessed with the default policy.
              Stop findings refuse the run; excluded or non-member symbols are ineligible at decision time.
-    delistings: optional verified delistings (symbol, last_date, proceeds_per_share; NaN proceeds = unknown).
+    delistings: optional explicit delistings (symbol, last_date, proceeds_per_share[, available_at]; NaN proceeds =
+             unknown). Without available_at the row is assumed known at the settlement open, and this is flagged.
+
+    Do not reuse one callable instance across runs: to compare costs use run_cost_scenarios with a strategy factory.
     """
     cfg = config or BacktestConfig()
     if target_kind not in ("weights", "shares"):
@@ -291,6 +368,8 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
             QualityPolicy(allow_static_universe=cfg.allow_static_universe))
     elif quality.report.input_fingerprint != content_fingerprint(bars, actions, membership):
         raise BacktestError("the quality decision was computed for different data")
+    elif quality.report.calendar != cal:
+        raise BacktestError("the quality decision was computed with a different exchange calendar")
     quality.raise_on_stop()
     if len(bars) == 0:
         raise BacktestError("no bars")
@@ -305,9 +384,13 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
     lag = pd.Timedelta(cfg.decision_lag)
     decision_times = closes + lag
     exec_times = opens if cfg.execution == "next_open" else closes
-    if D > 1 and (exec_times[1:] <= decision_times[:-1]).any():
-        raise BacktestError("execution would be at or before the decision time; reduce decision_lag")
-    delist = _delisting_schedule(symbols, sessions, membership, delistings, market)
+    if (_ns(decision_times) >= market.deadline).any():
+        raise BacktestError("a decision must precede the next session open, otherwise execution could be at or before "
+                            "it and events at that open would be missed; reduce decision_lag")
+    opens_ns = _ns(opens)
+    explicit = _explicit_delistings(delistings, sessions, opens_ns, col, market)
+    member, ended = _membership_matrices(membership, sessions, symbols)
+    infer = cfg.delisting.infer_from_membership and membership is not None
 
     schedule = None
     if not callable(targets):
@@ -317,14 +400,22 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
     shares = np.zeros(S)
     avg_cost = np.zeros(S)
     last_mark = np.full(S, np.nan)
-    settled = np.zeros(S, dtype=bool)
+    mark_row = np.full(S, -1)                # session whose close is the current mark
+    settled = np.zeros(S, dtype=bool)        # explicitly delisted: never traded again
+    claim = np.zeros(S, dtype=bool)          # delisted, proceeds unverified: marked at the estimate, not tradable
+    presumed: dict = {}                      # symbol index -> (shares, estimate) already booked as cash
+    receivables: list[dict] = []             # dividends entitled on the ex-date but not yet announced
     realized = dividends = costs = 0.0
     prev_value = cfg.initial_cash
     pending: list[dict] = []
-    daily, pos_rows, orders, trades, events = [], [], [], [], []
+    daily, pos_rows, mark_rows, orders, trades, events = [], [], [], [], [], []
     assumptions = set()
     if quality.survivorship != "point-in-time universe":
         assumptions.add("static universe: BIASED (no point-in-time membership)")
+    if schedule is not None:
+        assumptions.add("precomputed targets: their point-in-time provenance is not verified")
+    if any(not x["dated"] for x in explicit.values()):
+        assumptions.add("verified proceeds supplied without available_at: assumed known at the settlement open")
 
     def check_identity(i, value, holdings):
         unreal = float(np.sum(shares * (np.where(shares > 0, last_mark, 0.0) - avg_cost)))
@@ -336,11 +427,58 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
                                   f"(cash {cash!r})")
         return unreal
 
+    def drop_orders(s, reason):
+        nonlocal pending
+        pending = [o for o in pending if o["s"] != s or _cancel(o, orders, reason)]
+
+    def credit_dividend(i, s, held, per_share, reference, ex_i):
+        nonlocal cash, dividends
+        if per_share >= reference:
+            raise BacktestError(f"{symbols[s]}: dividend {float(per_share)!r} with ex-date {sessions[ex_i].date()} is not "
+                                f"below the last price {float(reference)!r}; impossible corporate action")
+        cash += held * per_share
+        dividends += held * per_share
+        events.append({"time": opens[i], "symbol": symbols[s], "kind": "dividend", "value": per_share,
+                       "shares_before": held, "shares_after": held, "cash": held * per_share,
+                       "last_session": sessions[ex_i]})
+
+    def settle(i, s, proceeds, last_i):
+        """Close the position in s at session i: verified proceeds, or the policy estimate as cash or as a claim."""
+        nonlocal cash, realized
+        q = shares[s]
+        if proceeds is None:
+            source = cfg.delisting.label
+            assumptions.add(f"delisting proceeds {source}")
+            if claim[s]:
+                return
+            per_share = cfg.delisting.proceeds(last_mark[s])
+            if cfg.delisting.unverified == "claim":
+                claim[s], last_mark[s] = True, per_share
+                events.append({"time": opens[i], "symbol": symbols[s], "kind": "delisting_claim", "value": per_share,
+                               "shares_before": q, "shares_after": q, "cash": 0.0, "source": source,
+                               "last_session": sessions[last_i]})
+                return
+            presumed[s] = (q, per_share)
+        else:
+            per_share, source = proceeds, "verified proceeds"
+        realized += (per_share - avg_cost[s]) * q
+        cash += q * per_share
+        events.append({"time": opens[i], "symbol": symbols[s], "kind": "delisting", "value": per_share,
+                       "shares_before": q, "shares_after": 0.0, "cash": q * per_share, "source": source,
+                       "last_session": sessions[last_i]})
+        shares[s], avg_cost[s], claim[s] = 0.0, 0.0, False
+
     for i in range(D):
         day_notional = 0.0
         # ---- 1-2. corporate actions at the open
         for s in np.flatnonzero(market.split[i] != 1.0):
             r = market.split[i, s]
+            if market.split_avail[i, s] > opens_ns[i]:
+                if shares[s] > 0 or any(o["s"] == s for o in pending):
+                    raise UnobservableActionError(
+                        f"{symbols[s]}: the split with ex-date {sessions[i].date()} was announced only after the open, "
+                        "while a position or order depends on it; the share count cannot be known point-in-time")
+                continue
             if shares[s] > 0:
                 events.append({"time": opens[i], "symbol": symbols[s], "kind": "split", "value": r,
                                "shares_before": shares[s], "shares_after": shares[s] * r, "cash": 0.0})
@@ -351,54 +489,59 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
                 if o["s"] == s:
                     o["target"] *= r
                     o["ref_volume"] *= r
-        for s in np.flatnonzero(market.dividend[i] != 0.0):
-            if shares[s] > 0:
-                amount = shares[s] * market.dividend[i, s]
-                cash += amount
-                dividends += amount
-                events.append({"time": opens[i], "symbol": symbols[s], "kind": "dividend",
-                               "value": market.dividend[i, s], "shares_before": shares[s],
-                               "shares_after": shares[s], "cash": amount})
+        for x in [x for x in receivables if x["due"] == i]:
+            receivables.remove(x)
+            credit_dividend(i, x["s"], x["shares"], x["per_share"], x["reference"], x["ex"])
+        for s in np.flatnonzero((market.dividend[i] != 0.0) & (shares > 0) & ~claim):
+            if market.dividend_avail[i, s] <= opens_ns[i]:
+                credit_dividend(i, s, shares[s], market.dividend[i, s], last_mark[s], i)
+            else:  # entitled, but nobody can know or spend it before the announcement
+                due = int(np.searchsorted(opens_ns, market.dividend_avail[i, s], side="left"))
+                receivables.append({"s": s, "shares": shares[s], "per_share": market.dividend[i, s], "ex": i,
+                                    "due": due, "reference": last_mark[s]})
+                assumptions.add("dividends announced after the ex-date open are booked at their announcement")
         # ---- 3. delisting settlements
-        for s, (settle_i, verified, last_i) in delist.items():
-            if settle_i != i or settled[s]:
+        for s, x in explicit.items():
+            if x["due"] != i:
                 continue
+            drop_orders(s, "delisted")
+            if shares[s] > 0:
+                settle(i, s, x["proceeds"], x["last"])
+            elif s in presumed and x["proceeds"] is not None:
+                q, estimate = presumed.pop(s)
+                delta = q * (x["proceeds"] - estimate)
+                if cash + delta < 0:
+                    raise BacktestError(f"{symbols[s]}: verified proceeds are below the estimate and the difference "
+                                        "was already spent; use DelistingPolicy(unverified='claim')")
+                cash += delta
+                realized += delta
+                events.append({"time": opens[i], "symbol": symbols[s], "kind": "delisting_true_up",
+                               "value": x["proceeds"] - estimate, "shares_before": 0.0, "shares_after": 0.0,
+                               "cash": delta, "source": "verified proceeds", "last_session": sessions[x["last"]]})
             settled[s] = True
-            pending = [o for o in pending if o["s"] != s or _cancel(o, orders, "delisted")]
-            if shares[s] <= 0:
-                continue
-            if verified is not None:
-                per_share, source = verified, "verified proceeds"
-            else:
-                if not _valid(last_mark[s]):
-                    raise BacktestError(f"{symbols[s]}: no valid last close to value the delisted position")
-                per_share, source = cfg.delisting.proceeds(last_mark[s]), cfg.delisting.label
-                assumptions.add(f"delisting proceeds {source}")
-            amount = shares[s] * per_share
-            realized += (per_share - avg_cost[s]) * shares[s]
-            cash += amount
-            events.append({"time": opens[i], "symbol": symbols[s], "kind": "delisting", "value": per_share,
-                           "shares_before": shares[s], "shares_after": 0.0, "cash": amount, "source": source,
-                           "last_session": sessions[last_i]})
-            shares[s] = 0.0
-            avg_cost[s] = 0.0
+        if infer:
+            gone = (shares > 0) & ~claim & ~member[i] & (ended[i] >= 0) & ~market.published[i]
+            for s in np.flatnonzero(gone):
+                drop_orders(s, "delisted")
+                settle(i, s, None, ended[i, s])
+                assumptions.add("delisting presumed: membership ended and the symbol stopped trading")
         # ---- 4-5. execution
         if pending:
             price_row = market.open[i] if cfg.execution == "next_open" else market.close[i]
-            fills, cash, realized, costs, day_notional = _execute(
-                pending, price_row, market.has_bar[i], exec_times[i], cfg, symbols, shares, avg_cost, cash,
-                realized, costs, orders, trades)
-            for s, p in fills:
-                if not _valid(last_mark[s]) or cfg.execution == "next_open":
-                    last_mark[s] = p  # until today's close, the latest observed trade price
+            filled, cash, realized, costs, day_notional = _execute(
+                pending, price_row, market, i, exec_times[i], cfg, symbols, shares, avg_cost, cash, realized, costs,
+                orders, trades)
+            if any(q > market.volume[i, s] for s, q in filled):
+                assumptions.add("some fills exceed the session's reported volume: their size was not achievable")
             pending = []
         # ---- 6. mark to market at the close
-        valid_close = market.has_bar[i] & np.isfinite(market.close[i]) & (market.close[i] > 0)
+        valid_close = market.markable[i] & ~claim
         last_mark = np.where(valid_close, market.close[i], last_mark)
+        mark_row = np.where(valid_close, i, mark_row)
         held = shares > 0
         if (held & ~np.isfinite(last_mark)).any():
             raise AccountingError("a held position has no valuation price")
-        stale = held & ~valid_close
+        stale = held & ~valid_close & ~claim
         holdings = float(np.sum(np.where(held, shares * last_mark, 0.0)))
         value = cash + holdings
         unreal = check_identity(i, value, holdings)
@@ -409,7 +552,12 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
                       "turnover": day_notional / prev_value if prev_value > 0 else np.nan,
                       "gross_exposure": holdings / value if value > 0 else np.nan,
                       "net_exposure": holdings / value if value > 0 else np.nan,
-                      "stale_positions": int(stale.sum())})
+                      "stale_positions": int(stale.sum()),
+                      "delisted_claims": float(np.sum(shares[claim] * last_mark[claim]))})
+        for s in np.flatnonzero(held):
+            j = mark_row[s]
+            mark_rows.append((sessions[i], symbols[s], shares[s], avg_cost[s], last_mark[s], sessions[j],
+                              market.avail[j, s], "claim" if claim[s] else "stale" if stale[s] else "close"))
         if stale.any():
             assumptions.add("held positions valued at their last available close on days without a valid close")
         pos_rows.append(shares.copy())
@@ -421,7 +569,7 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
             # no new targets, but holdings that became ineligible are still exited (risk control)
             if cfg.ineligible_action == "exit" and held.any():
                 elig = set(quality.eligible_symbols(t_dec))
-                pending = _forced_exits(shares, elig, symbols, settled, t_dec, exec_t, market, i)
+                pending = _forced_exits(shares, elig, symbols, settled | claim, t_dec, exec_t, market, i)
                 if i + 1 >= D:
                     pending = [o for o in pending if _cancel(o, orders, "no execution session")]
             continue
@@ -429,7 +577,7 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
         dec_px = np.full(S, np.nan)
         dec_vol = np.full(S, np.nan)
         for s in range(S):
-            if not settled[s]:
+            if not (settled[s] or claim[s]):
                 dec_px[s], dec_vol[s] = market.decision_price(i, s, t_ns)
         known = held & np.isfinite(dec_px)
         if (held & ~np.isfinite(dec_px)).any():
@@ -440,19 +588,21 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
             raw = schedule[sessions[i]]
         else:
             ctx = DecisionContext(sessions[i], t_dec, tuple(sorted(elig)),
-                                  {symbols[s]: shares[s] for s in np.flatnonzero(held)}, cash, v_dec,
-                                  {symbols[s]: dec_px[s] for s in range(S) if np.isfinite(dec_px[s])}, data)
+                                  {symbols[s]: float(shares[s]) for s in np.flatnonzero(held & ~claim)},
+                                  float(cash), float(v_dec),
+                                  {symbols[s]: float(dec_px[s]) for s in range(S) if np.isfinite(dec_px[s])},
+                                  data.as_of(t_dec))
             out = targets(ctx)
             if out is None:
                 if cfg.ineligible_action == "exit":
-                    pending = _forced_exits(shares, elig, symbols, settled, t_dec, exec_t, market, i)
+                    pending = _forced_exits(shares, elig, symbols, settled | claim, t_dec, exec_t, market, i)
                     if i + 1 >= D:
                         pending = [o for o in pending if _cancel(o, orders, "no execution session")]
                 continue
             raw = _validate_row(pd.Series(out, dtype="float64"), col, "weights")
         exec_i = i + 1
         pending = _orders_for(raw, target_kind if schedule is not None else "weights", v_dec, dec_px, dec_vol,
-                              shares, elig, symbols, settled, cfg, t_dec,
+                              shares, elig, symbols, settled | claim, cfg, t_dec,
                               exec_times[exec_i] if exec_i < D else pd.NaT, orders)
         if exec_i >= D:
             for o in pending:
@@ -463,21 +613,60 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
     prev = np.concatenate([[cfg.initial_cash], daily_df["value"].to_numpy()[:-1]])
     with np.errstate(divide="ignore", invalid="ignore"):
         daily_df["net_return"] = np.where(prev > 0, daily_df["value"].to_numpy() / prev - 1, np.nan)
+    marks = _frame(mark_rows, MARK_COLUMNS)
+
+    # ---- items still open after the last session
+    unsettled = [{"symbol": symbols[x["s"]], "kind": "dividend not yet announced", "shares": x["shares"],
+                  "marked_value": 0.0, "expected_cash": x["shares"] * x["per_share"]} for x in receivables]
+    for s in np.flatnonzero(shares > 0):
+        x, marked = explicit.get(s), shares[s] * last_mark[s]
+        if x is not None and x["due"] >= D:
+            per_share = x["proceeds"] if x["proceeds"] is not None else cfg.delisting.proceeds(last_mark[s])
+            kind, expected = "delisting settles after the sample", shares[s] * per_share
+        elif claim[s]:
+            kind, expected = "delisted: proceeds unverified", np.nan
+        elif membership is not None and (not member[-1, s] or (
+                membership.loc[membership["symbol"] == symbols[s], "end_date"] == sessions[-1]).any()):
+            kind, expected = "membership ended: exit or delisting unresolved", np.nan
+        else:
+            continue
+        unsettled.append({"symbol": symbols[s], "kind": kind, "shares": shares[s], "marked_value": marked,
+                          "expected_cash": expected})
+    if unsettled:
+        assumptions.add("terminal value excludes the outcome of unsettled items (see result.unsettled)")
+
+    if schedule is not None:
+        rows = [[str(d), v.tolist()] for d, v in sorted(schedule.items())]
+        _strategy_id = "frame:" + sha256_bytes(canonical_json([target_kind, symbols, rows]).encode())
+    identity = {"data": quality.report.input_fingerprint,
+                "calendar": canonical_json(calendar_descriptor(cal)),
+                "quality": sha256_bytes(repr((quality.policy, quality.report.config)).encode()),
+                "delistings": sha256_bytes(b"" if delistings is None else delistings.to_csv(index=False).encode()),
+                "config": repr(replace(cfg, cost_multiplier=1.0)),
+                "targets": _strategy_id}          # None: a strategy instance, whose initial state is unverified
     positions = pd.DataFrame(np.array(pos_rows), index=sessions, columns=symbols)
     return BacktestResult(daily=daily_df, positions=positions, orders=_frame(orders, ORDER_COLUMNS),
                           trades=_frame(trades, TRADE_COLUMNS), events=_frame(events, EVENT_COLUMNS),
-                          assumptions=tuple(sorted(assumptions)), config=cfg, survivorship=quality.survivorship)
+                          assumptions=tuple(sorted(assumptions)), config=cfg, survivorship=quality.survivorship,
+                          marks=marks, unsettled=_frame(unsettled, UNSETTLED_COLUMNS), identity=identity)
 
 
 ORDER_COLUMNS = ("decision_time", "execution_time", "symbol", "target", "requested", "filled", "status", "reason")
 TRADE_COLUMNS = ("decision_time", "execution_time", "symbol", "quantity", "price", "notional", "commission",
                  "spread_cost", "slippage_cost", "total_cost")
 EVENT_COLUMNS = ("time", "symbol", "kind", "value", "shares_before", "shares_after", "cash", "source",
-                 "last_session")
+                 "last_session")  # last_session: the last listed session, or a dividend's ex-date
+MARK_COLUMNS = ("date", "symbol", "shares", "average_cost", "mark", "mark_session", "mark_available_at", "status")
+UNSETTLED_COLUMNS = ("symbol", "kind", "shares", "marked_value", "expected_cash")
 
 
 def _frame(rows, columns) -> pd.DataFrame:
-    return pd.DataFrame(rows, columns=list(columns))
+    df = pd.DataFrame(rows, columns=list(columns))
+    for c in df.columns.intersection(["decision_time", "execution_time", "time", "mark_available_at"]):
+        df[c] = pd.to_datetime(df[c], utc=True).astype("datetime64[ns, UTC]")  # also when empty or all missing
+    for c in df.columns.intersection(["last_session", "mark_session"]):
+        df[c] = pd.to_datetime(df[c]).astype("datetime64[ns]")
+    return df
 
 
 def _validate_row(row: pd.Series, col: dict, kind: str) -> np.ndarray:
@@ -567,7 +756,7 @@ def _orders_for(target_vec, kind, v_dec, dec_px, dec_vol, shares, elig, symbols,
     return pending
 
 
-def _execute(pending, price_row, has_bar, t_exec, cfg, symbols, shares, avg_cost, cash, realized, costs,
+def _execute(pending, price_row, market: _Market, i, t_exec, cfg, symbols, shares, avg_cost, cash, realized, costs,
              orders, trades):
     fills = []
     notional_total = 0.0
@@ -577,8 +766,9 @@ def _execute(pending, price_row, has_bar, t_exec, cfg, symbols, shares, avg_cost
         qty = o["target"] - shares[s]  # re-derived after any split at this open
         o["record"]["requested"] = qty
         p = price_row[s]
-        if not has_bar[s] or not _valid(p):
-            _cancel(o, orders, "no execution price")
+        refused = market.refusal(i, s, p)
+        if refused:
+            _cancel(o, orders, refused)
             continue
         limit = abs(qty)
         reason = ""
@@ -614,7 +804,7 @@ def _execute(pending, price_row, has_bar, t_exec, cfg, symbols, shares, avg_cost
         trades.append({"decision_time": o["record"]["decision_time"], "execution_time": t_exec,
                        "symbol": symbols[s], "quantity": signed * q, "price": p, "notional": q * p,
                        "commission": com, "spread_cost": spr, "slippage_cost": slp, "total_cost": total})
-        fills.append((s, p))
+        fills.append((s, q))
 
     for o, s, p, q, reason in sells:
         if sum(cfg.costs(q, p)) > q * p + cash:
@@ -646,13 +836,60 @@ def _execute(pending, price_row, has_bar, t_exec, cfg, symbols, shares, avg_cost
     return fills, cash, realized, costs, notional_total
 
 
-def run_cost_scenarios(data: MarketData, targets, config: BacktestConfig | None = None,
-                       multipliers=(0.0, 1.0, 2.0, 3.0), **kwargs) -> dict:
+def same_result(a: BacktestResult, b: BacktestResult) -> bool:
+    """Exact equality of every simulated table."""
+    return all(getattr(a, f).equals(getattr(b, f))
+               for f in ("daily", "positions", "orders", "trades", "events", "marks"))
+
+
+def run_cost_scenarios(data: MarketData, targets: pd.DataFrame | None = None, config: BacktestConfig | None = None,
+                       multipliers=(0.0, 1.0, 2.0, 3.0), *, strategy_factory: Callable[[int], Strategy] | None = None,
+                       seed: int = 0, quality: QualityDecision | None = None, **kwargs) -> dict:
     """Independent full re-simulations with transaction costs scaled by each multiplier (A6 cost sensitivity).
 
     Each scenario starts from the initial cash, so cash, position sizes, cash-constrained fills and compounding
     follow that scenario's own cost path. Multiplier 0 is the zero-cost (gross) portfolio.
+
+    Give either a target frame or `strategy_factory(seed)`, which must build a new strategy in its initial state. A
+    strategy instance is refused: whatever it remembers from one scenario would leak into the next, and copying an
+    arbitrary callable does not guarantee independence. Independence is also checked: after all scenarios, the first
+    one is simulated again with another new strategy and must reproduce exactly. That detects state shared through
+    classes, globals, files or unseeded random numbers, unless it happens not to affect the first scenario.
     """
     cfg = config or BacktestConfig()
-    from dataclasses import replace
-    return {m: run_backtest(data, targets, replace(cfg, cost_multiplier=float(m)), **kwargs) for m in multipliers}
+    if strategy_factory is None and callable(targets):
+        raise BacktestError("a strategy instance cannot be shared between cost scenarios; pass strategy_factory=, a "
+                            "callable that takes the seed and returns a new strategy")
+    if (targets is None) == (strategy_factory is None):
+        raise BacktestError("give exactly one of targets or strategy_factory")
+    multipliers = [float(m) for m in multipliers]
+    if not multipliers or len(set(multipliers)) != len(multipliers):
+        raise BacktestError("cost multipliers must be non-empty and unique")
+    if quality is None:
+        quality = assess(data.full_history(), data.all_actions(), kwargs.get("membership"),
+                         calendar=data.calendar).apply(QualityPolicy(allow_static_universe=cfg.allow_static_universe))
+    built: list = []
+
+    def simulate(m):
+        strategy, name = targets, None
+        if strategy_factory is not None:
+            strategy = strategy_factory(seed)
+            if not callable(strategy):
+                raise BacktestError("strategy_factory must return a callable strategy")
+            stateless = isinstance(strategy, types.FunctionType) and strategy.__closure__ is None
+            if not stateless and any(strategy is b for b in built):
+                raise BacktestError("strategy_factory returned the same strategy instance twice; it must build a new "
+                                    "one")
+            built.append(strategy)
+            kind = type(strategy_factory)
+            name = (f"factory:{getattr(strategy_factory, '__module__', kind.__module__)}."
+                    f"{getattr(strategy_factory, '__qualname__', kind.__qualname__)}:seed={seed}")
+        return run_backtest(data, strategy, replace(cfg, cost_multiplier=m), quality=quality, _strategy_id=name,
+                            **kwargs)
+
+    results = {m: simulate(m) for m in multipliers}
+    if strategy_factory is not None and not same_result(simulate(multipliers[0]), results[multipliers[0]]):
+        raise BacktestError("the strategy is not reproducible: repeating a scenario with a new strategy from the "
+                            "factory gave a different result, so state is shared between runs or randomness is not "
+                            "seeded")
+    return results

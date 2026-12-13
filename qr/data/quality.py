@@ -8,14 +8,16 @@ Principles:
 - Nothing is repaired, interpolated, filled or dropped. The input is preserved, and every finding and every
   exclusion is recorded with its reason.
 - A large move is not an error by itself. Moves explained by a split or dividend are recorded as `info`.
-  Unexplained moves are reported as *suspicious* (`warning`). Only patterns that real markets do not produce,
-  such as a jump that immediately reverses, or frozen prices while volume is reported, are rated `error`.
+  Unexplained moves are reported as *suspicious*. Automatic exclusion is reserved for `structural` defects: records
+  that cannot be true whatever the market did (NaN, negative or incoherent prices). Heuristic patterns that a real
+  market can produce, such as a jump that reverses or frozen prices, are flagged by default whatever their severity.
 - Every point-in-time finding carries `known_at`, the earliest instant at which it was detectable from
   information available then. Eligibility at time t uses only findings with known_at <= t, so a future defect,
   delisting or corporate action never changes an earlier decision. Retrospective diagnostics (findings that need
   the whole history) have no `known_at`. They can stop a run, but they can never drive point-in-time exclusion.
-- Sequence checks assume each symbol's bars are published in date order. Out-of-order publication is itself
-  reported (`availability_out_of_order`).
+- Prefix invariance: the findings active at t on the full history equal those computed from only the records
+  published by t. Late bars and late corporate actions start a new epoch at their publication (see
+  `_sequence_checks`); they never relabel the past.
 """
 from __future__ import annotations
 
@@ -39,6 +41,7 @@ class Check:
     severity: str
     pit: bool          # has a point-in-time known_at and is symbol-specific, so it may drive exclusion
     description: str
+    structural: bool = True   # False: a heuristic that genuine market behaviour can trigger (never excluded by default)
 
 
 CHECKS: dict[str, Check] = {
@@ -59,12 +62,12 @@ CHECKS: dict[str, Check] = {
     # series behaviour
     "missing_bar": Check("warning", True, "expected session has no bar while the symbol is listed"),
     "calendar_session_no_data": Check("warning", False, "no symbol has data for a calendar session (holiday?)"),
-    "stale_prices": Check("error", True, "OHLC frozen at the previous close for several sessions with volume"),
+    "stale_prices": Check("error", True, "OHLC frozen at the previous close for several sessions with volume", False),
     "no_trading_run": Check("warning", True, "OHLC frozen with zero volume for several sessions (illiquid/halt?)"),
     "unexplained_jump": Check("warning", True, "return beyond the jump threshold with no corporate action"),
-    "spike_reversal": Check("error", True, "jump reversed by the next return (likely a bad print)"),
+    "spike_reversal": Check("error", True, "jump reversed by the next return (bad print or genuine reversal)", False),
     "corporate_action_mismatch": Check("warning", True, "action-adjusted return still beyond the jump threshold"),
-    "jump_explained_late": Check("warning", True, "jump explained by an action announced only after the bar"),
+    "jump_explained_late": Check("warning", True, "past jump explained only by an action announced after the bar"),
     "explained_by_corporate_action": Check("info", True, "raw move explained by a split or dividend"),
     # corporate actions
     "action_non_session": Check("error", True, "corporate action ex_date is not a session"),
@@ -196,9 +199,12 @@ def assess(bars: pd.DataFrame, actions: pd.DataFrame | None = None, membership: 
         if not np.isfinite(v) or v < 0:
             f.add("invalid_volume", sym, date, i, t, f"volume={_fmt(v)}")
 
-    # ---- duplicates: the first row of each (symbol, date) group is the reference for sequence checks
-    first = ~b.duplicated(["symbol", "date"], keep="first")
-    for (sym, date), g in b[b.duplicated(["symbol", "date"], keep=False)].groupby(["symbol", "date"], sort=True):
+    # ---- duplicates
+    # the first *published* row of each (symbol, date) is the reference, so a later copy never replaces it
+    by_publication = b.sort_values("available_at", kind="mergesort", na_position="last")
+    first = ~by_publication.duplicated(["symbol", "date"], keep="first").reindex(b.index)
+    for (sym, date), g in by_publication[by_publication.duplicated(["symbol", "date"], keep=False)].groupby(
+            ["symbol", "date"], sort=True):
         ref = g.iloc[0]
         for k in range(1, len(g)):
             row = g.iloc[k]
@@ -209,11 +215,8 @@ def assess(bars: pd.DataFrame, actions: pd.DataFrame | None = None, membership: 
                   "identical copy" if same else "conflicting values")
 
     # ---- per-symbol sequences (first row per date, with availability)
-    acts = {(r.symbol, r.ex_date): [] for r in a.itertuples()}
-    for r in a.itertuples():
-        acts[(r.symbol, r.ex_date)].append(r)
     for sym, g in b[first & known].groupby("symbol", sort=True):
-        _sequence_checks(f, cfg, sym, g, acts)
+        _sequence_checks(f, cfg, sym, g, a[a["symbol"] == sym])
 
     # ---- expected sessions and missing bars
     _missing_bar_checks(f, cal, b, m, first & known)
@@ -234,134 +237,241 @@ def _valid_close(c: np.ndarray) -> np.ndarray:
     return np.isfinite(c) & (c > 0)
 
 
-def _sequence_checks(f: _Findings, cfg: QualityConfig, sym: str, g: pd.DataFrame, acts: dict) -> None:
-    idx = g.index.to_numpy()
-    dates = g["date"].to_numpy()
-    av = g["available_at"]
-    # publication order: a bar published after a later-dated bar of the same symbol (knowable on its arrival)
-    later_min = av.iloc[::-1].cummin().iloc[::-1].shift(-1)
-    for k in np.flatnonzero((later_min < av).to_numpy()):
-        f.add("availability_out_of_order", sym, dates[k], idx[k], av.iloc[k],
+_NS_MAX = np.iinfo("int64").max
+_NS_MIN = np.iinfo("int64").min
+
+
+def _ns(s) -> np.ndarray:
+    """UTC instants as int64 nanoseconds."""
+    return pd.DatetimeIndex(s).tz_convert(None).to_numpy("datetime64[ns]").view("int64")
+
+
+def _instant(ns):
+    return pd.NaT if ns is None or ns == _NS_MAX else pd.Timestamp(int(ns), tz="UTC")
+
+
+def _sequence_checks(f: _Findings, cfg: QualityConfig, sym: str, g: pd.DataFrame, acts: pd.DataFrame) -> None:
+    """Checks on one symbol's date-ordered bars, evaluated on what had been published at each instant.
+
+    Invariant: the findings active at instant t are a function of the bars and actions published by t. A verdict
+    triggered by a newly appended bar uses earlier rows only, so it stays valid while information arrives in order.
+    Information that arrives late (a bar after a later-dated bar; an action after a bar it affects) can change
+    older verdicts. Each such arrival therefore starts a new epoch, in which the checks are re-evaluated on
+    everything known by then. Verdicts that no longer hold are resolved at that instant, and new ones start there.
+    """
+    idx, dates, av = g.index.to_numpy(), g["date"].to_numpy(), _ns(g["available_at"])
+    cols = {c: g[c].to_numpy() for c in ("open", "high", "low", "close", "volume")}
+    earliest_from = np.minimum.accumulate(av[::-1])[::-1]            # earliest publication among rows >= k
+    late_bar = np.zeros(len(g), dtype=bool)
+    late_bar[:-1] = earliest_from[1:] < av[:-1]
+    for k in np.flatnonzero(late_bar):
+        f.add("availability_out_of_order", sym, dates[k], idx[k], _instant(av[k]),
               "published after a later-dated bar of the same symbol")
-    # frozen prices: OHLC all equal to the previous bar's close
-    o, h, lo, c, vol = (g[x].to_numpy() for x in ("open", "high", "low", "close", "volume"))
-    frozen = np.zeros(len(g), dtype=bool)
+    # same-day order: split before dividend, because dividends are quoted in the post-split basis
+    acts = acts.sort_values(["ex_date", "kind"], ascending=[True, False], kind="mergesort")
+    a_ex, a_split = acts["ex_date"].to_numpy(), (acts["kind"] == "split").to_numpy()
+    a_val, a_av = acts["value"].to_numpy(), _ns(acts["available_at"]) if len(acts) else np.array([], dtype="int64")
+    first_affected = np.searchsorted(dates, a_ex, side="left")
+    late_act = np.array([p < len(g) and a_av[j] > earliest_from[p] for j, p in enumerate(first_affected)], dtype=bool)
+
+    starts = [_NS_MIN, *np.unique(np.concatenate([av[late_bar], a_av[late_act]])).tolist()]
+    active: dict = {}
+    closed: list = []
+    for w, begin in enumerate(starts):
+        until = starts[w + 1] if w + 1 < len(starts) else None
+        kb = np.ones(len(g), dtype=bool) if until is None else av < until
+        ka = np.ones(len(acts), dtype=bool) if until is None else a_av < until
+        verdicts = _verdicts(cfg, idx[kb], dates[kb], av[kb], {c: v[kb] for c, v in cols.items()},
+                             a_ex[ka], a_split[ka], a_val[ka], a_av[ka]) if kb.any() else {}
+        for key in [k for k in active if k not in verdicts or verdicts[k][0] > begin]:
+            closed.append((*active.pop(key), begin))
+        for key, (start, end, date, row, detail) in verdicts.items():
+            start = max(start, begin)
+            if end is not None and max(end, begin) <= start:
+                if key in active:
+                    closed.append((*active.pop(key), begin))
+                continue
+            if key not in active:
+                active[key] = (key[0], date, row, start, detail)
+            if end is not None:
+                closed.append((*active.pop(key), end))
+    for check, date, row, start, detail, end in closed + [(*v, None) for v in active.values()]:
+        if end is None or end > start:
+            f.add(check, sym, date, row, _instant(start), detail, resolved_at=_instant(end))
+
+
+def _verdicts(cfg, idx, dates, av, cols, a_ex, a_split, a_val, a_av) -> dict:
+    """(check, date) -> (start, end or None, date, row, detail) for a date-ordered set of known bars and actions.
+
+    Every `start` is the publication of the last row the verdict depends on, so each verdict is causal in the row
+    order. Details must not mention anything observed after `start`.
+    """
+    out: dict = {}
+
+    def put(check, start, date, row, detail="", end=None):
+        out[(check, pd.Timestamp(date))] = (int(start), None if end is None else int(end), date, int(row), detail)
+
+    o, h, lo, c, vol = (cols[x] for x in ("open", "high", "low", "close", "volume"))
+    n = len(c)
+    # frozen prices: OHLC all equal to the previous bar's close. The label uses volume observed so far.
+    frozen = np.zeros(n, dtype=bool)
     frozen[1:] = (o[1:] == c[:-1]) & (h[1:] == c[:-1]) & (lo[1:] == c[:-1]) & (c[1:] == c[:-1]) & _valid_close(c[:-1])
-    k = 0
-    while k < len(g):
-        if not frozen[k]:
-            k += 1
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], frozen.astype("int8"), [0]])))
+    for k, stop in zip(edges[::2], edges[1::2]):
+        if stop - k < cfg.stale_sessions:
             continue
-        end = k
-        while end + 1 < len(g) and frozen[end + 1]:
-            end += 1
-        n = end - k + 1
-        if n >= cfg.stale_sessions:
-            hit = k + cfg.stale_sessions - 1  # the bar that makes the run detectable
-            check = "no_trading_run" if (vol[k:end + 1] == 0).all() else "stale_prices"
-            f.add(check, sym, dates[k], idx[k], av.iloc[hit], f"{n} sessions at {_fmt(c[k])}")
-        k = end + 1
+        hit = k + cfg.stale_sessions - 1                             # the bar that makes the run detectable
+        traded = np.flatnonzero(vol[k:stop] != 0)
+        first_traded = k + traded[0] if len(traded) else None
+        detail = f"at least {cfg.stale_sessions} sessions at {_fmt(c[k])}"
+        if first_traded is None or first_traded > hit:
+            put("no_trading_run", av[hit], dates[k], idx[k], detail,
+                end=None if first_traded is None else av[first_traded])
+        if first_traded is not None:
+            put("stale_prices", av[max(hit, first_traded)], dates[k], idx[k], detail)
     # zero volume with a price change
-    zero = np.zeros(len(g), dtype=bool)
+    zero = np.zeros(n, dtype=bool)
     zero[1:] = (vol[1:] == 0) & _valid_close(c[1:]) & ((c[1:] != c[:-1]) | (h[1:] != lo[1:]))
     for k in np.flatnonzero(zero):
-        f.add("zero_volume_with_price_change", sym, dates[k], idx[k], av.iloc[k])
-    # returns between consecutive valid closes, adjusted for that day's corporate actions
+        put("zero_volume_with_price_change", av[k], dates[k], idx[k])
     valid = np.flatnonzero(_valid_close(c))
-    if len(valid) < 2:
-        return
-    ret_rows = valid[1:]
-    prev = valid[:-1]
-    ratio = np.ones(len(ret_rows))
-    div = np.zeros(len(ret_rows))
-    has_act = np.zeros(len(ret_rows), dtype=bool)
-    act_known = [pd.NaT] * len(ret_rows)
-    pos = {pd.Timestamp(dates[q]): j for j, q in enumerate(ret_rows)}
-    for (s, ex), day in acts.items():
-        j = pos.get(ex) if s == sym else None
-        if j is None:
+    # dividends against the last valid close before the ex-date, translated through every split in between
+    for j in np.flatnonzero(~a_split):
+        at = np.searchsorted(dates, a_ex[j], side="left")
+        prior = valid[valid < at]
+        if at == n or not len(prior):
             continue
-        has_act[j] = True
-        ratio[j] = float(np.prod([r.value for r in day if r.kind == "split"]))
-        div[j] = float(sum(r.value for r in day if r.kind == "dividend"))
-        act_known[j] = max(r.available_at for r in day)
-    raw = np.log(c[ret_rows] / c[prev])
-    econ = (c[ret_rows] + div) * ratio / c[prev]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        adj = np.where(econ > 0, np.log(np.where(econ > 0, econ, 1.0)), np.inf)
-    sigma = (pd.Series(np.abs(adj)).where(np.isfinite(adj)).shift(1)
+        p = prior[-1]
+        between = a_split & (a_ex > dates[p]) & (a_ex <= a_ex[j])
+        basis = c[p] / float(np.prod(a_val[between]))
+        if a_val[j] >= basis:
+            put("dividend_exceeds_price", max(av[at], a_av[j]), a_ex[j], -1,
+                f"dividend {_fmt(a_val[j])} >= prior close {_fmt(basis)}")
+    # economic returns between consecutive valid closes: hold one share and replay every action in between
+    if len(valid) < 2:
+        return out
+    prev, cur = valid[:-1], valid[1:]
+    shares, cash = np.ones(len(cur)), np.zeros(len(cur))
+    has_act, act_known = np.zeros(len(cur), dtype=bool), np.full(len(cur), _NS_MIN)
+    for ex, is_split, value, known in zip(a_ex, a_split, a_val, a_av):
+        j = np.searchsorted(dates[cur], ex, side="left")
+        if j == len(cur) or ex <= dates[prev[j]]:
+            continue
+        if is_split:
+            shares[j] *= value
+        else:
+            cash[j] += shares[j] * value
+        has_act[j], act_known[j] = True, max(act_known[j], known)
+    raw = np.log(c[cur] / c[prev])
+    adj = np.log((c[cur] * shares + cash) / c[prev])
+    sigma = (pd.Series(np.abs(adj)).shift(1)
              .rolling(cfg.jump_window, min_periods=cfg.jump_min_history).median() * 1.4826).to_numpy()
     thr = np.where(np.isnan(sigma), cfg.jump_min_log, np.maximum(cfg.jump_min_log, cfg.jump_sigmas * sigma))
     for j in np.flatnonzero((np.abs(adj) > thr) | (has_act & (np.abs(raw) > thr))):
-        q = ret_rows[j]
-        t = av.iloc[q]
-        d = dates[q]
+        q = cur[j]
+        d, row = dates[q], idx[q]
         if abs(adj[j]) > thr[j]:
-            detail = f"log return {_fmt(adj[j])} > threshold {_fmt(thr[j])}"
-            f.add("corporate_action_mismatch" if has_act[j] else "unexplained_jump", sym, d, idx[q], t, detail)
-            if j + 1 < len(ret_rows) and np.sign(adj[j + 1]) == -np.sign(adj[j]) \
+            put("corporate_action_mismatch" if has_act[j] else "unexplained_jump", max(av[q], act_known[j]), d, row,
+                f"log return {_fmt(adj[j])} > threshold {_fmt(thr[j])}")
+            if j + 1 < len(cur) and np.sign(adj[j + 1]) == -np.sign(adj[j]) \
                     and abs(adj[j + 1]) >= cfg.spike_reversal * abs(adj[j]):
-                f.add("spike_reversal", sym, d, idx[q], av.iloc[ret_rows[j + 1]],
-                      f"{_fmt(adj[j])} then {_fmt(adj[j + 1])}")
-        elif has_act[j] and abs(raw[j]) > thr[j]:
-            ak = act_known[j]
-            f.add("explained_by_corporate_action", sym, d, idx[q], max(t, ak),
-                  f"raw {_fmt(raw[j])}, adjusted {_fmt(adj[j])}")
-            if ak > t:
-                f.add("jump_explained_late", sym, d, idx[q], t, f"action announced {ak.isoformat()}", resolved_at=ak)
+                put("spike_reversal", av[cur[j + 1]], d, row, f"{_fmt(adj[j])} then {_fmt(adj[j + 1])}")
+        else:
+            t = max(av[q], act_known[j])
+            put("explained_by_corporate_action", t, d, row, f"raw {_fmt(raw[j])}, adjusted {_fmt(adj[j])}")
+            if act_known[j] > av[q]:
+                put("jump_explained_late", t, d, row,
+                    f"unexplained from {_instant(av[q]).isoformat()} until the action was announced")
+    return out
 
 
 def _missing_bar_checks(f: _Findings, cal: TradingCalendar, b: pd.DataFrame, m, usable: pd.Series) -> None:
+    """Expected sessions without a published bar, as a function of what had been published at each instant.
+
+    Session d is overdue for symbol s once a later-dated bar has been published (of any symbol when membership says
+    s is listed, otherwise of s itself) and s has some published bar. While no symbol has a bar for d and at least two
+    expect one, d looks like a holiday: that is not a missing bar of any single symbol. A bar published later
+    resolves the finding at its publication.
+    """
     ub = b[usable]
     if ub.empty:
         if m is not None:
             for sym in sorted(m["symbol"].unique()):
                 f.add("member_without_data", sym, None, -1, pd.NaT)
         return
-    g_first, g_last = ub["date"].min(), ub["date"].max()
-    # evidence that session d is overdue: the earliest availability of any bar dated strictly after d.
-    # (Same-session bars do not count, so staggered publication times across symbols are not "missing".)
-    per_date = ub.groupby("date")["available_at"].min().sort_index()
-    suffix_min = per_date.iloc[::-1].cummin().iloc[::-1]
-    after = suffix_min.shift(-1)  # for a present date d: min over dates > d
-    present = {s: set(d) for s, d in ub.groupby("symbol")["date"]}
-    expected: dict[str, list] = {}
+    never = _NS_MAX
+    first_bar = pd.Series(_ns(ub["available_at"]), index=ub["date"]).groupby(level=0).min().sort_index()
+    day_index, day_first = first_bar.index, first_bar.to_numpy()
+    after_min = np.append(np.minimum.accumulate(day_first[::-1])[::-1], never)  # earliest publication of days >= k
+    upto_min = np.concatenate([[never], np.minimum.accumulate(day_first)])       # ... of the first k days
+    published: dict = {}                                                         # symbol -> {date: (instant, row)}
+    for sym, g in ub.groupby("symbol", sort=True):
+        published[sym] = dict(zip(g["date"], zip(_ns(g["available_at"]).tolist(), g.index)))
+    expected: dict[str, pd.DatetimeIndex] = {}
+    overdue: dict[str, np.ndarray] = {}
     if m is not None:
         for sym, rows in m.groupby("symbol", sort=True):
-            if sym not in present:
+            if sym not in published:
                 f.add("member_without_data", sym, None, -1, pd.NaT)
                 continue
-            days = []
+            parts = []
             for r in rows.itertuples():
-                lo = max(r.start_date, g_first)
-                hi = g_last if pd.isna(r.end_date) else min(r.end_date, g_last)
+                lo = max(r.start_date, day_index[0])
+                hi = day_index[-1] if pd.isna(r.end_date) else min(r.end_date, day_index[-1])
                 if lo <= hi:
-                    days.extend(cal.sessions(lo, hi))
+                    parts.extend(cal.sessions(lo, hi))
+            days = pd.DatetimeIndex(parts, dtype="datetime64[ns]")
+            seen = min(t for t, _ in published[sym].values())
             expected[sym] = days
+            at = day_index.searchsorted(days, side="right")
+            # overdue needs later data, data for that session or before (the sample has started), and a bar of s
+            overdue[sym] = np.maximum(np.maximum(after_min[at], upto_min[at]), seen)
     else:
-        for sym, dates in present.items():
-            expected[sym] = list(cal.sessions(min(dates), max(dates)))
-    missing: dict = {}
-    n_expected: dict = {}
-    for sym, days in expected.items():
-        for d in days:
-            n_expected[d] = n_expected.get(d, 0) + 1
-            if d not in present.get(sym, ()):
-                missing.setdefault(d, []).append(sym)
-    # a bar published after data for its session (or later) already existed was missing in the meantime
-    evidence = pd.Series(after.reindex(ub["date"]).to_numpy(), index=ub.index)
-    for i in ub.index[(evidence < ub["available_at"]).to_numpy()]:
-        f.add("missing_bar", ub.at[i, "symbol"], ub.at[i, "date"], i, evidence[i],
-              f"bar published only at {ub.at[i, 'available_at'].isoformat()}", resolved_at=ub.at[i, "available_at"])
-    for d in sorted(missing):
-        pos = suffix_min.index.searchsorted(d, side="right")
-        known_at = suffix_min.iloc[pos] if pos < len(suffix_min) else pd.NaT  # NaT: not yet established
-        if d not in per_date.index and n_expected[d] >= 2 and len(missing[d]) == n_expected[d]:
-            f.add("calendar_session_no_data", DATASET, d, -1, known_at,
-                  f"{n_expected[d]} expected symbols, none has data")
-            continue
-        for sym in sorted(missing[d]):
-            f.add("missing_bar", sym, d, -1, known_at)
+        for sym, bars in published.items():
+            own = pd.DatetimeIndex(sorted(bars))
+            t = np.array([bars[d][0] for d in own], dtype="int64")
+            before = np.concatenate([[never], np.minimum.accumulate(t)])
+            later = np.append(np.minimum.accumulate(t[::-1])[::-1], never)
+            days = cal.sessions(own[0], own[-1])
+            expected[sym] = days
+            overdue[sym] = np.maximum(before[own.searchsorted(days, side="left")],
+                                      later[own.searchsorted(days, side="right")])
+    by_day: dict = {}
+
+    def expecting(day) -> list:
+        """Sorted instants at which each symbol expecting a bar on `day` becomes overdue."""
+        if not by_day:
+            for s, days in expected.items():
+                for d, t in zip(days, overdue[s].tolist()):
+                    by_day.setdefault(d, []).append(t)
+        return sorted(by_day[day])
+
+    first_of = dict(zip(day_index, day_first.tolist()))
+    unseen_days = set()
+    for sym in sorted(expected):
+        own = published[sym]
+        for d, start in zip(expected[sym], overdue[sym].tolist()):
+            at, row = own.get(d, (never, -1))
+            if at <= start and at != never:
+                continue
+            day_seen = first_of.get(d, never)
+            detail = "" if at == never else f"bar published only at {_instant(at).isoformat()}"
+            if day_seen == never and len(expecting(d)) >= 2:
+                unseen_days.add(d)
+            if start == never:
+                if day_seen != never:
+                    f.add("missing_bar", sym, d, row, pd.NaT, detail)  # not established yet
+                continue
+            spans = [(start, at)]
+            if day_seen > start and len(expecting(d)) >= 2:
+                holiday_from = expecting(d)[1]                         # two symbols overdue, none with a bar
+                if holiday_from < day_seen:
+                    spans = [(start, min(holiday_from, at)), (day_seen, at)]
+            for lo, hi in spans:
+                if lo < hi:
+                    f.add("missing_bar", sym, d, row, _instant(lo), detail, resolved_at=_instant(hi))
+    for d in sorted(unseen_days):
+        f.add("calendar_session_no_data", DATASET, d, -1, pd.NaT, f"{len(by_day[d])} expected symbols, none has data")
 
 
 def _action_checks(f: _Findings, cal: TradingCalendar, b: pd.DataFrame, a: pd.DataFrame, m, usable) -> None:
@@ -387,13 +497,6 @@ def _action_checks(f: _Findings, cal: TradingCalendar, b: pd.DataFrame, a: pd.Da
             prior = g[(g["date"] < r.ex_date) & _valid_close(g["close"].to_numpy())]
             if prior.empty:
                 f.add("action_without_prior_close", r.symbol, r.ex_date, -1, pd.NaT)
-                continue
-            p = prior.iloc[-1]
-            same_day = a[(a["symbol"] == r.symbol) & (a["ex_date"] == r.ex_date) & (a["kind"] == "split")]["value"]
-            basis = p["close"] / (float(same_day.iloc[0]) if len(same_day) else 1.0)
-            if r.value >= basis:
-                f.add("dividend_exceeds_price", r.symbol, r.ex_date, -1, max(r.available_at, p["available_at"]),
-                      f"dividend {_fmt(r.value)} >= prior close {_fmt(basis)}")
 
 
 def _membership_checks(f: _Findings, cal: TradingCalendar, b: pd.DataFrame, m: pd.DataFrame, usable) -> None:
@@ -411,11 +514,12 @@ def _membership_checks(f: _Findings, cal: TradingCalendar, b: pd.DataFrame, m: p
             if not pd.isna(r.end_date):
                 cond &= dates <= r.end_date
             inside |= cond
-        outside = ~inside
-        starts = outside & ~outside.shift(1, fill_value=False)  # one finding per contiguous run outside
-        for i in g.index[starts.to_numpy()]:
+        # one finding per gap between membership intervals, dated at its first *published* bar
+        gap = pd.Series(np.searchsorted(rows["start_date"].to_numpy(), dates.to_numpy(), side="right"), index=g.index)
+        for _, run in g[~inside].groupby(gap[~inside], sort=True):
+            i = run["available_at"].idxmin()
             f.add("bar_outside_membership", sym, g.at[i, "date"], i, g.at[i, "available_at"],
-                      "never a member" if rows.empty else "outside membership interval")
+                  "never a member" if rows.empty else "outside membership interval")
 
 
 # =========================================================================== reports and policies
@@ -443,7 +547,7 @@ class QualityReport:
         ends = []
         for r in ex.itertuples():
             end = r.resolved_at
-            if policy.exclude_for_sessions is not None:
+            if policy.exclude_for_sessions is not None and not pd.isna(r.known_at):
                 d = self.calendar.local_date(r.known_at)
                 for _ in range(policy.exclude_for_sessions):
                     d = self.calendar.next_session(d)
@@ -467,8 +571,9 @@ class QualityPolicy:
     """What to do with each check: `stop` (refuse the run), `exclude` (point-in-time ineligibility from
     `known_at`), `flag` (record only) or `ignore` (record, marked ignored).
 
-    Defaults by severity: critical=stop, error=exclude, warning=flag, info=flag. Retrospective checks cannot be
-    set to `exclude`. `exclude_for_sessions=None` keeps an exclusion until the finding is resolved (usually
+    Defaults by severity: critical=stop, error=exclude (structural checks only; heuristic errors are flagged),
+    warning=flag, info=flag. Excluding on a heuristic must be requested explicitly, as a predeclared trading rule.
+    Retrospective checks cannot be set to `exclude`. `exclude_for_sessions=None` keeps an exclusion until the finding is resolved (usually
     never); an integer ends it at the close of that many sessions after detection.
     """
     overrides: tuple = ()
@@ -494,7 +599,7 @@ class QualityPolicy:
             return explicit
         c = CHECKS[check]
         default = DEFAULT_ACTION[c.severity]
-        return "flag" if default == "exclude" and not c.pit else default
+        return "flag" if default == "exclude" and not (c.pit and c.structural) else default
 
 
 @dataclass(frozen=True)

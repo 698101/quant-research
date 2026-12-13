@@ -14,9 +14,11 @@ Conventions (also in docs/DESIGN_1A.md, "Performance metrics"):
   the returns is used as is.
 * A metric that is mathematically undefined (too few observations, zero dispersion, no drawdown, no
   non-zero returns, ...) is NaN, never 0 or +-inf; reports state the reason.
-* Drawdowns are measured on the equity curve that starts at the initial capital, so a loss in the first
-  period is a drawdown from the initial capital. Max drawdown is a positive fraction of the peak.
-* Inputs are never repaired: missing or non-finite observations raise MetricsInputError.
+* Drawdowns are measured on the whole value path, starting at the initial capital, so a loss in the first
+  period is a drawdown from the initial capital. Max drawdown is a positive fraction of the peak. When the peak
+  value is observed several times, the drawdown starts at the LAST observation at the peak.
+* Inputs are never repaired: missing or non-finite observations raise MetricsInputError, and so do paths whose
+  period returns or compounded equity leave the floating-point range. A derived metric outside that range is NaN.
 """
 from __future__ import annotations
 
@@ -159,30 +161,41 @@ def returns_from_values(values: pd.Series) -> tuple[pd.Series, int | None]:
         if (v[ruin:] != 0).any():
             raise MetricsInputError("value recovers from zero: inconsistent portfolio accounting")
     end = v.size if ruin is None else ruin + 1
-    r = v[1:end] / v[:end - 1] - 1.0
+    with np.errstate(over="ignore"):
+        r = v[1:end] / v[:end - 1] - 1.0
+    if not np.isfinite(r).all():
+        raise MetricsInputError("a period return is outside the floating-point range")
     return pd.Series(r, index=idx[1:end], name="return"), ruin
 
 
 # =========================================================================== return metrics
 
-def _total(r: np.ndarray) -> float:
-    return float(np.prod(1.0 + r) - 1.0) if r.size else math.nan
+def _finite(x: float) -> float:
+    """A derived value outside the floating-point range is undefined, never infinite."""
+    return float(x) if math.isfinite(x) else math.nan
 
 
 def total_return(returns) -> float:
     """Compounded total return prod(1 + r_t) - 1. NaN without observations."""
-    return _total(_returns(returns))
+    r = _returns(returns)
+    with np.errstate(over="ignore"):
+        return _finite(np.prod(1.0 + r) - 1.0) if r.size else math.nan
 
 
-def _cagr(total: float, years: float) -> tuple[float, str | None]:
-    if math.isnan(total):
+def _log_growth(r: np.ndarray) -> float:
+    """Log of the compounded growth factor; -inf after a complete loss, NaN without observations."""
+    if not r.size:
+        return math.nan
+    return -math.inf if (r == -1).any() else float(np.log1p(r).sum())
+
+
+def _cagr(log_growth: float, years: float) -> tuple[float, str | None]:
+    if math.isnan(log_growth):
         return math.nan, "no return observations"
     if not (years > 0):
         return math.nan, "non-positive elapsed time"
-    if total == -1.0:
-        return -1.0, None
     try:
-        return math.expm1(math.log1p(total) / years), None
+        return math.expm1(log_growth / years), None
     except OverflowError:
         return math.nan, "annualised growth is too large to represent (sample far too short to annualise)"
 
@@ -194,19 +207,26 @@ def cagr(returns, periods_per_year: float = 252.0, years: float | None = None) -
     """
     r = _returns(returns)
     y = r.size / _scale(periods_per_year) if years is None else years
-    return _cagr(_total(r), y)[0]
+    return _cagr(_log_growth(r), y)[0]
 
 
 def annualised_mean_return(returns, periods_per_year: float = 252.0) -> float:
     """ARITHMETIC mean per-period return x periods_per_year. Not a compounded growth rate (see cagr)."""
     r = _returns(returns)
-    return float(r.mean() * _scale(periods_per_year)) if r.size else math.nan
+    return _finite(_moments(r)[0] * _scale(periods_per_year)) if r.size else math.nan
+
+
+def _moments(x: np.ndarray, ddof: int = 0) -> tuple[float, float]:
+    """Mean and standard deviation, rescaled when squares could overflow."""
+    s = float(np.max(np.abs(x)))
+    s = s if s > 1e100 else 1.0
+    return float(np.mean(x / s) * s), float(np.std(x / s, ddof=ddof) * s)
 
 
 def _vol(r: np.ndarray, ppy: float, ddof: int) -> tuple[float, str | None]:
     if r.size <= ddof or r.size < 2:
         return math.nan, f"needs at least 2 observations, has {r.size}"
-    return float(r.std(ddof=ddof) * math.sqrt(ppy)), None
+    return _finite(_moments(r, ddof)[1] * math.sqrt(ppy)), None
 
 
 def annualised_volatility(returns, periods_per_year: float = 252.0, ddof: int = 1) -> float:
@@ -217,11 +237,10 @@ def annualised_volatility(returns, periods_per_year: float = 252.0, ddof: int = 
 def _sharpe(r, rf, ppy, ddof, tol) -> tuple[float, str | None]:
     if r.size < 2:
         return math.nan, f"needs at least 2 observations, has {r.size}"
-    excess = r - rf
-    sd = excess.std(ddof=ddof)
+    mean, sd = _moments(r - rf, ddof)
     if sd <= tol:
         return math.nan, "zero volatility of excess returns"
-    return float(excess.mean() / sd * math.sqrt(ppy)), None
+    return _finite(mean / sd * math.sqrt(ppy)), None
 
 
 def sharpe_ratio(returns, risk_free=0.0, periods_per_year: float = 252.0, ddof: int = 1,
@@ -257,7 +276,7 @@ def _sortino(r, mar, ppy, tol) -> tuple[float, str | None]:
     dd = _downside(r, mar)
     if dd <= tol:
         return math.nan, "zero downside deviation (no return below the minimum acceptable return)"
-    return float(np.mean(r - mar) / dd * math.sqrt(ppy)), None
+    return _finite(_moments(r - mar)[0] / dd * math.sqrt(ppy)), None
 
 
 def sortino_ratio(returns, mar=0.0, periods_per_year: float = 252.0, zero_tolerance: float = 1e-12) -> float:
@@ -275,7 +294,11 @@ def sortino_ratio(returns, mar=0.0, periods_per_year: float = 252.0, zero_tolera
 
 def _equity(r: np.ndarray) -> np.ndarray:
     """E_0 = 1 (initial capital), E_t = prod_{s<=t} (1 + r_s)."""
-    return np.concatenate([[1.0], np.cumprod(1.0 + r)])
+    with np.errstate(over="ignore", under="ignore"):
+        e = np.concatenate([[1.0], np.cumprod(1.0 + r)])
+    if not np.isfinite(e).all() or (e[1:][np.cumsum(r == -1) == 0] == 0).any():
+        raise MetricsInputError("compounded equity leaves the floating-point range")
+    return e
 
 
 def drawdown_series(returns) -> pd.Series:
@@ -307,7 +330,8 @@ def _episodes(e: np.ndarray, labels: list, tol: float) -> pd.DataFrame:
 
     An episode starts when equity falls below its running peak by more than `tol` (relative) and ends at the
     first later period with equity >= peak x (1 - tol) (recovery). An episode still open at the end is
-    unrecovered: its duration runs to the last observation and its recovery fields are missing.
+    unrecovered: its duration runs to the last observation and its recovery fields are missing. The peak is the
+    last observation at the peak value (within `tol`), so time spent at the peak is never counted as drawdown.
     """
     rows = []
     peak_v, peak_p, ep = e[0], 0, None
@@ -318,8 +342,7 @@ def _episodes(e: np.ndarray, labels: list, tol: float) -> pd.DataFrame:
                 ep["recovery_period"] = t
                 rows.append(ep)
                 ep = None
-            if e[t] > peak_v:
-                peak_v, peak_p = e[t], t
+            peak_v, peak_p = max(peak_v, e[t]), t
         else:
             depth = 1.0 - e[t] / peak_v
             if ep is None:
@@ -470,14 +493,15 @@ def compute_metrics(values: pd.Series, config: MetricsConfig | None = None, *, r
     notes, undefined, m = [], {}, {}
 
     def put(name, value, reason=None):
+        if isinstance(value, float) and not math.isfinite(value):
+            value, reason = math.nan, reason or "outside the floating-point range"
+            undefined[name] = reason
         m[name] = value
-        if isinstance(value, float) and math.isnan(value):
-            undefined[name] = reason or "undefined"
 
     years, why = _years(n_total, values.index, cfg)
     if ruin is not None:
         notes.append(f"complete capital loss at {values.index[ruin]!r}; return statistics use the {r.size} "
-                     "periods up to and including the loss")
+                     "periods up to and including the loss; drawdowns run to the last valuation")
     if isinstance(values.index, pd.DatetimeIndex) and n_total > 0:
         span = (values.index[-1] - values.index[0]) / pd.Timedelta(days=1)
         if span >= 90:
@@ -495,20 +519,30 @@ def compute_metrics(values: pd.Series, config: MetricsConfig | None = None, *, r
 
     put("observations", r.size)
     put("years", years, why)
-    tot = float(values.iloc[-1] / values.iloc[0] - 1.0) if n_total else math.nan
-    put("total_return", tot, "no return observations")
-    c, why = _cagr(tot, years) if not math.isnan(years) else (math.nan, why)
+    # the value path, not the compounded returns, defines total return, CAGR and drawdowns: it has no rounding history
+    v = values.to_numpy(dtype="float64")
+    with np.errstate(over="ignore"):
+        ratio = float(v[-1] / v[0])
+    put("total_return", ratio - 1.0 if n_total else math.nan, None if n_total else "no return observations")
+    if not n_total:
+        growth = math.nan
+    elif v[-1] == 0:
+        growth = -math.inf
+    elif 1e-300 < ratio < 1e300:
+        growth = math.log(ratio)
+    else:
+        growth = math.log(v[-1]) - math.log(v[0])
+    c, why = _cagr(growth, years) if not math.isnan(years) else (math.nan, why)
     put("cagr", c, why)
-    put("annualised_mean_return", float(r.mean() * ppy) if r.size else math.nan, "no return observations")
+    put("annualised_mean_return", _moments(r)[0] * ppy if r.size else math.nan,
+        None if r.size else "no return observations")
     put("annualised_volatility", *_vol(r, ppy, cfg.ddof))
     put("sharpe", *_sharpe(r, rf, ppy, cfg.ddof, cfg.zero_tolerance))
     put("downside_deviation", _downside(r, mr) * math.sqrt(ppy) if r.size else math.nan, "no return observations")
     put("sortino", *_sortino(r, mr, ppy, cfg.zero_tolerance))
-    e = _equity(r)
-    mdd = _max_dd(e)
+    mdd = _max_dd(v)
     put("max_drawdown", mdd, "no return observations")
-    labels = _labels(rets, r.size, values.index[0])
-    ep = _episodes(e, labels, cfg.recovery_tolerance)
+    ep = _episodes(v, list(values.index), cfg.recovery_tolerance)
     if r.size and ep.empty:
         for k in ("max_drawdown_duration", "longest_drawdown_periods"):
             put(k, 0)
@@ -524,7 +558,7 @@ def compute_metrics(values: pd.Series, config: MetricsConfig | None = None, *, r
             float(worst["periods_to_recovery"]) if worst["recovered"] else math.nan, "drawdown not recovered")
         put("longest_drawdown_periods", int(ep["duration_periods"].max()))
     put("in_drawdown_at_end", bool(r.size and not ep.empty and not ep["recovered"].iloc[-1]))
-    put("current_drawdown", float(1.0 - e[-1] / e.max()) if r.size else math.nan, "no return observations")
+    put("current_drawdown", float(1.0 - v[-1] / v.max()) if r.size else math.nan, "no return observations")
     put("calmar", c / mdd if (mdd > cfg.zero_tolerance and not math.isnan(c)) else math.nan,
         "no return observations" if not r.size else "no drawdown" if not (mdd > cfg.zero_tolerance)
         else "CAGR undefined")
@@ -593,13 +627,16 @@ SENSITIVITY_COLUMNS = ("total_return", "cagr", "annualised_volatility", "sharpe"
 def cost_sensitivity(results: dict, config: MetricsConfig | None = None) -> pd.DataFrame:
     """Metrics per cost multiplier from independently simulated scenarios (run_cost_scenarios).
 
-    If the 0x (zero-cost) scenario is present, cost_drag_* = zero-cost metric - scenario metric.
+    If the 0x (zero-cost) scenario is present, cost_drag_* = zero-cost metric - scenario metric. The `undefined`
+    column names every NaN metric of the row with its reason.
     """
     _check_scenarios(results)
     rows = {}
     for mult in sorted(results):
         rep = backtest_metrics(results[mult], config)
-        rows[float(mult)] = {c: rep.metrics.get(c, math.nan) for c in SENSITIVITY_COLUMNS}
+        rows[float(mult)] = {**{c: rep.metrics.get(c, math.nan) for c in SENSITIVITY_COLUMNS},
+                             "undefined": "; ".join(f"{c}: {rep.undefined[c]}" for c in SENSITIVITY_COLUMNS
+                                                    if c in rep.undefined)}
     table = pd.DataFrame.from_dict(rows, orient="index")
     table.index.name = "cost_multiplier"
     if 0.0 in table.index:
@@ -646,3 +683,9 @@ def _check_scenarios(results: dict) -> None:
         if (res.config.initial_cash != first.config.initial_cash
                 or not res.daily.index.equals(first.daily.index)):
             raise MetricsInputError("scenarios must share initial capital and sessions")
+        if res.identity["targets"] is None:
+            raise MetricsInputError("a scenario was run with a bare strategy instance, whose initial state is unverified; "
+                                    "use run_cost_scenarios with strategy_factory")
+        differs = [k for k in first.identity if res.identity[k] != first.identity[k]]
+        if differs:
+            raise MetricsInputError(f"scenarios are not comparable: they differ in {differs}, not only in costs")

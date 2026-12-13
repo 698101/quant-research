@@ -1,0 +1,79 @@
+# Remediation evidence (synthetic fixtures only)
+
+## Auditor's original script on the corrected code: Windows, Python 3.13, pandas 3.1.1, numpy 2.5.4
+F01_callback_future                  stops at audit_cases.py:60, AttributeError: 'PointInTimeView' object has no attribute '_data'
+F02_quality_stale                    stops at audit_cases.py:105, AssertionError: assertion no longer true
+F03_quality_late_action_and_gap      stops at audit_cases.py:126, AssertionError: assertion no longer true
+F04_late_action_cash                 stops at audit_cases.py:158, AssertionError: assertion no longer true
+F05_execution_invalid                stops at audit_cases.py:178, AssertionError: assertion no longer true
+F06_delist_inference                 stops at audit_cases.py:200, AssertionError: assertion no longer true
+F07_delayed_decision                 stops at audit_cases.py:60, BacktestError: a decision must precede the next session open, otherwise execution could be at or before it and events at that
+F08_cost_scenario_state              stops at audit_cases.py:238, BacktestError: a strategy instance cannot be shared between cost scenarios; pass strategy_factory=, a callable that takes the
+F09_drawdown_and_ruin                stops at audit_cases.py:249, AssertionError: assertion no longer true
+F10_metrics_nonfinite                stops at audit_cases.py:261, MetricsInputError: a period return is outside the floating-point range
+F11_csv_strictness                   stops at audit_cases.py:277, SchemaError: bars line 2: open='10\n' is not a number
+F12_cache_truth_and_redirect         stops at audit_cases.py:296, AssertionError: assertion no longer true
+F13_synthetic_boundary               stops at audit_cases.py:322, AssertionError: assertion no longer true
+F14_ledger_marks                     assertions hold
+F15_quality_calendar                 stops at audit_cases.py:60, BacktestError: the quality decision was computed with a different exchange calendar
+F16_quality_genuine_reversal         stops at audit_cases.py:362, AssertionError: assertion no longer true
+F17_adjustment_across_split_gap      stops at audit_cases.py:33, AssertionError: (np.float64(45.0), 47.5)
+checks_market                        assertions hold
+checks_execution_and_replay          assertions hold
+checks_quality                       assertions hold
+checks_metrics                       stops at audit_cases.py:523, BacktestError: a strategy instance cannot be shared between cost scenarios; pass strategy_factory=, a callable that takes the
+checks_synthetic                     assertions hold
+checks_metrics, strategy_factory     assertions hold
+
+## Same: WSL Ubuntu, Python 3.14.4, pandas 2.3.3, numpy 2.3.5
+F01_callback_future                  stops at audit_cases.py:60, AttributeError: 'PointInTimeView' object has no attribute '_data'
+F02_quality_stale                    stops at audit_cases.py:105, AssertionError: assertion no longer true
+F03_quality_late_action_and_gap      stops at audit_cases.py:126, AssertionError: assertion no longer true
+F04_late_action_cash                 stops at audit_cases.py:158, AssertionError: assertion no longer true
+F05_execution_invalid                stops at audit_cases.py:178, AssertionError: assertion no longer true
+F06_delist_inference                 stops at audit_cases.py:200, AssertionError: assertion no longer true
+F07_delayed_decision                 stops at audit_cases.py:60, BacktestError: a decision must precede the next session open, otherwise execution could be at or before it and events at that
+F08_cost_scenario_state              stops at audit_cases.py:238, BacktestError: a strategy instance cannot be shared between cost scenarios; pass strategy_factory=, a callable that takes the
+F09_drawdown_and_ruin                stops at audit_cases.py:249, AssertionError: assertion no longer true
+F10_metrics_nonfinite                stops at audit_cases.py:261, MetricsInputError: a period return is outside the floating-point range
+F11_csv_strictness                   stops at audit_cases.py:277, SchemaError: bars line 2: open='10\n' is not a number
+F12_cache_truth_and_redirect         stops at audit_cases.py:296, AssertionError: assertion no longer true
+F13_synthetic_boundary               stops at audit_cases.py:322, AssertionError: assertion no longer true
+F14_ledger_marks                     assertions hold
+F15_quality_calendar                 stops at audit_cases.py:60, BacktestError: the quality decision was computed with a different exchange calendar
+F16_quality_genuine_reversal         stops at audit_cases.py:362, AssertionError: assertion no longer true
+F17_adjustment_across_split_gap      stops at audit_cases.py:33, AssertionError: (np.float64(45.0), 47.5)
+checks_market                        assertions hold
+checks_execution_and_replay          assertions hold
+checks_quality                       assertions hold
+checks_metrics                       stops at audit_cases.py:523, BacktestError: a strategy instance cannot be shared between cost scenarios; pass strategy_factory=, a callable that takes the
+checks_synthetic                     assertions hold
+checks_metrics, strategy_factory     assertions hold
+
+## mutations.py: WSL
+caught   auditor: PIT bar boundary | 3 failed, e.g. ['test_availability_boundary_is_inclusive']
+caught   auditor: cache byte verification | 2 failed, e.g. ['test_cache_detects_tampering[csv]']
+caught   auditor: spike excluded before confirmation | 7 failed, e.g. ['test_findings_at_t_depend_only_on_records_published_by_t[0-False]']
+caught   auditor: participation uses execution volume | 1 failed, e.g. ['test_volume_cap_uses_decision_bar_volume_only']
+caught   auditor: Sortino drops non-shortfalls | 4 failed, e.g. ['test_constant_positive_returns']
+caught   F01 view keeps the dataset | 1 failed, e.g. ['test_F01_context_holds_no_reference_to_unpublished_records']
+caught   F04 late dividend spendable at once | 3 failed, e.g. ['test_F04_late_dividend_is_entitled_on_the_ex_date_but_spendable_after_its_announcement']
+caught   F04 hidden split in decision price | 1 failed, e.g. ['test_F04_hidden_split_does_not_change_the_decision_price']
+caught   F04 late split accepted | 2 failed, e.g. ['test_F04_hidden_split_of_a_position_or_order_is_refused[decide0]']
+caught   F05 coherence not required | 10 failed, e.g. ['test_F05_inadmissible_records_never_fill_whatever_the_policy_says[change0-inadmissible execution record: incoherent prices-next_open]']
+caught   F05 zero volume fills | 2 failed, e.g. ['test_F05_inadmissible_records_never_fill_whatever_the_policy_says[change5-no trading: zero volume-next_open]']
+caught   F05/F06 evidence deadline dropped | 2 failed, e.g. ['test_F05_inadmissible_records_never_fill_whatever_the_policy_says[change8-no execution price-next_open]']
+caught   F06 proceeds used before publication | 2 failed, e.g. ['test_F06_proceeds_are_used_only_from_their_publication']
+caught   F06 any future bar blocks settlement | 1 failed, e.g. ['test_F06_later_bars_do_not_change_an_earlier_settlement']
+caught   F07 lag check dropped | 2 failed, e.g. ['test_F07_decisions_must_precede_the_next_open[next_open]']
+caught   F08 repeat check dropped | 1 failed, e.g. ['test_F08_shared_state_is_refused_or_detected']
+caught   F08 identity not compared | 1 failed, e.g. ['test_F08_report_compares_only_matching_runs']
+caught   F09 first peak kept | 1 failed, e.g. ['test_F09_drawdown_starts_at_the_last_peak_and_runs_to_the_last_valuation']
+caught   F10 unscaled moments | 1 failed, e.g. ['test_F10_extreme_values_give_finite_metrics_or_a_stated_reason']
+caught   F12 links followed | 2 failed, e.g. ['test_F12_cache_keeps_truth_and_rejects_redirected_files[config0]']
+caught   F15 calendar not compared | 1 failed, e.g. ['test_F15_quality_decision_must_use_the_same_calendar']
+caught   F16 reversal excluded | 1 failed, e.g. ['test_F16_a_coherent_reversal_does_not_force_a_sale']
+caught   F17 split gap ignored | 1 failed, e.g. ['test_F17_dividend_after_a_split_without_a_bar']
+caught   accounting: average cost not split | 38 failed, e.g. ['test_removing_the_future_does_not_change_the_past[1]']
+caught   accounting: late dividend on current shares | 1 failed, e.g. ['test_F04_late_dividend_belongs_to_the_ex_date_holder']
+survivors: 0

@@ -4,6 +4,29 @@ The scope comes from the frozen `docs/QUANT_MILESTONE_1.md` and `docs/objective_
 orchestrator repository's versions. This file records the decisions made while implementing that scope. It does
 not extend it.
 
+**Revised after the audit of `131ed61`** (`AUDIT_1A_131ed61.md`). The corrections and the reasons are in
+`REMEDIATION_1A_131ed61.md`. Corrected behaviour is described here directly, and the section "Information boundaries" states
+the invariants that tie it together.
+
+## Information boundaries
+1. **Decisions.** Everything used at `decision_time` was published by then: bars, actions, quality findings, proceeds.
+2. **Ledger.** Fills, cash, positions, marks and settlements of session i depend only on records published by the open of
+   session i+1, the session's *evidence deadline*. A daily bar appears after its session, so the fill at an open can be
+   confirmed only afterwards. Nothing published after the deadline can create, cancel or reprice it.
+3. **Quality.** The findings active at t on the full history equal those computed from the records published by t.
+4. **Replay.** `qr.backtest.invariance.check_prefix_invariance` tests 1 to 3 for any strategy: it reruns on truncated data
+   and requires an identical past. Use it on every strategy before trusting a result.
+
+**What this does and does not protect against.** A callable strategy gets detached copies of the visible records and no
+reference to the dataset, so it cannot read the future *by accident*. This is not a sandbox. Python code in the same
+process can reach other objects on purpose (frames, the garbage collector, files), and a strategy can bring knowledge of the
+future with it (hard-coded dates, a closure over the data, a model trained on later data). The replay check does not see
+that either. Untrusted or agent-written strategies need a separate process that receives only the detached context. That
+runner does not exist yet, and is required before agents may submit strategies.
+
+**Publication dates that the data does not have.** Membership rows carry no announcement date and are assumed known on their
+effective dates. Delistings without `available_at` are assumed known at the settlement open, and the result says so.
+
 ## General principles
 - **Fail closed and never repair data.**
   - Structural violations raise. These are the ones that would make look-ahead possible or results ambiguous:
@@ -34,9 +57,10 @@ not extend it.
     be at or after the session close.
   - A point-in-time view at `as_of` returns exactly the bars with `available_at <= as_of`. The boundary is
     inclusive.
-- **`LookAheadError`.** It is raised when the requested `end` falls after the `as_of` local date, or when any
-  matching bar in the requested range exists but is not yet available. An open-ended request returns only
-  the knowable bars.
+- **`LookAheadError`.** It is raised when the requested `end` is after the `as_of` local date, or when the range includes a
+  session later than the last visible one. An open-ended request returns only the knowable bars. If one symbol is published
+  later than the others, it is simply absent from the result: raising would reveal that its bar exists.
+- **Views are detached.** `PointInTimeView` copies the visible rows and holds no reference to `MarketData`.
 
 ## Corporate actions and adjusted prices (task 1)
 - **Inputs.**
@@ -46,7 +70,8 @@ not extend it.
     post-split basis.
 - **Backward adjustment.** Bars dated before ex-date e are multiplied as follows:
   - Split ratio r: price × 1/r, volume × r.
-  - Dividend D: price × (1 − D/P), where P is the last raw close before e, expressed in e's share basis.
+  - Dividend D: price × (1 − D/P), where P is the last raw close before e, expressed in e's share basis
+    through every split after that close, up to and including e (also splits on sessions without a bar).
   - The adjusted return on the ex-date is therefore P_e / (P − D). This is the conventional
     "dividend reinvested" adjusted close.
   - Undefined factors raise rather than being skipped: a missing or non-positive prior close, or D ≥ P.
@@ -81,11 +106,12 @@ not extend it.
 
 ## Data sources, cache and reproducibility (task 2)
 - **Interface.** `PriceSource.load()` returns `SourceData`: canonical bars, actions, optional membership, a
-  `Provenance` record and, for synthetic data only, `truth`. Sources never fill, drop or repair observations.
+  `Provenance` record and, for synthetic data only, `truth` (typed tables with their own fingerprint). Sources never fill, drop or repair observations.
 - **CSV ingestion is strict.**
   - The input must be UTF-8 with an exact header. Unknown, duplicate or missing columns raise, as do ragged rows.
   - Dates must be `YYYY-MM-DD`. Instants must be ISO 8601 with an explicit offset.
   - Numbers must be plain decimal or exponent notation, or `inf`. Tokens such as `1_000` or ` 1` raise.
+    The whole field must match, so a trailing newline or a non-ASCII digit raises too.
     Missing values are an empty field, `NA`, `NaN` or `nan`, and are kept as NaN.
   - Floats are parsed with Python's correctly rounded `float()`, so a `repr` round-trip is exact.
   - Bar availability comes from an `available_at` column or an explicitly declared `publication_lag`. Giving
@@ -95,6 +121,7 @@ not extend it.
   - The model is geometric Brownian motion in economic terms, with known log returns `r_t`, so that
     (P_t + D_t) × ratio_t / P_{t−1} = exp(r_t) holds exactly. The data include splits, dividends (given as a
     yield on the prior close), listings and delistings.
+  - A requested listing or delisting is recorded in membership and truth even on the first or last session.
   - Injected defects are listed in `truth["events"]`: missing bars, value overrides (NaN or invalid), exact
     duplicates, stale runs, unexplained jumps, and availability shifts.
   - Each symbol has an independent PCG64 stream keyed by (seed, SHA-256 of the symbol).
@@ -107,7 +134,11 @@ not extend it.
   - There is one directory per cache key: the SHA-256 of the source name, descriptor and format version. CSV
     descriptors include input-file hashes.
   - Entries are written atomically.
-  - Every load re-verifies file hashes, the manifest's file names and the content fingerprint.
+  - Every load re-verifies file hashes, the manifest's file names, and the content and truth fingerprints. Only regular
+    files inside the entry are read (no links), and the verified bytes are the parsed bytes.
+  - The manifest lies beside the data. It detects corruption and accidental changes; it does not prove origin.
+  - Synthetic cache keys include the generator's identity (algorithm version, numpy version, digest of a numeric probe),
+    so one key never stands for two exact contents.
 - **Measured cross-environment result (2026-12-09).** Ten years, 4 symbols, about 9,500 bars, compared between
   Windows (Python 3.13, numpy 2.5.4, pandas 3.1.1, pyarrow 25) and the sandbox (Python 3.14.4, numpy 2.3.5,
   pandas 2.3.3, pyarrow 23).
@@ -117,6 +148,8 @@ not extend it.
     Logical fingerprints and file hashes therefore differ across the two environments.
   - Within one environment the output is byte-identical.
   - Cross-environment equivalence is checked with `compare_logical(rtol=1e-12)` and a golden-value test.
+  - **Proposed A7 contract, to be ratified by the owner:** byte-identical results within one pinned environment, 1e-12
+    relative tolerance across environments, and one archived dataset (compared by fingerprint) for all strategy comparisons.
 
 ## Data quality engine (task 3)
 - **Separation of duties.**
@@ -129,14 +162,17 @@ not extend it.
   - A large move is not an error by itself:
     - A move explained by a recorded split or dividend is `info` (`explained_by_corporate_action`).
     - An unexplained move is `warning` (`unexplained_jump`: suspicious, cause unknown).
-    - Only patterns that markets do not produce are `error`. These are a jump reversed by the next return
-      (`spike_reversal`), and OHLC frozen at the previous close while volume is reported (`stale_prices`).
+    - A jump reversed by the next return (`spike_reversal`) and OHLC frozen at the previous close while volume is
+      reported (`stale_prices`) are `error`, but *heuristic*: real markets can produce both.
+  - **Only structural defects are excluded by default**: records that cannot be true whatever the market did, such as
+    NaN, non-positive or incoherent prices. Heuristic errors are flagged. Excluding them is a trading rule, which has to be
+    chosen explicitly and tested.
   - Frozen prices with zero volume are `no_trading_run` (`warning`): possible illiquidity or a halt, not
     presumed wrong.
   - Zero volume on its own is not reported; zero volume with a price change is a `warning`.
 - **Jump threshold.** A jump is |economic log return| > max(0.15, 8 × robust sigma).
-  - The return is computed between consecutive valid closes and adjusted for that day's split ratio and
-    dividend.
+  - The return is computed between consecutive valid closes. All known splits and dividends between the two are
+    replayed in order, including those on sessions without a bar.
   - The robust sigma is 1.4826 × the median |return| of the trailing 60 returns. It is used once 20 trailing
     returns exist, and uses trailing data only.
   - Measured result: 130,450 clean simulated bars (50 symbols, 10 years, 20% annual volatility) produced zero
@@ -153,22 +189,23 @@ not extend it.
   - Every point-in-time finding has `known_at`, the earliest instant it was detectable with information
     available then:
     - a bar's own `available_at`;
-    - the bar completing a stale run;
+    - the bar completing a stale run (later volume can turn a `no_trading_run` into `stale_prices` only from then on);
     - the next bar, for a spike reversal;
     - the first later-session data anywhere, for a missing bar;
-    - the later of the action's and the prior bar's availability, for dividend checks.
+    - the later of the action's availability and the first bar on or after the ex-date, for dividend checks.
   - Findings that can stop applying have `resolved_at`. Examples are a bar published late (missing until
-    published) and a jump explained by a late-announced action.
+    published) and an unexplained jump, which becomes `jump_explained_late` when the action is announced.
+  - A bar or action published late starts a new *epoch*: the checks are evaluated again from that instant with the enlarged
+    information. Verdicts of earlier epochs keep their dates.
   - Eligibility at t uses only findings with `known_at <= t < resolved_at`.
-  - A test checks that eligibility computed on the full history equals eligibility computed on the data
-    available at t. It probes 37 times under a policy that excludes every point-in-time check.
+  - Randomised tests compare every active finding on the full history with a fresh assessment of the records published by t,
+    with gaps, defects, splits, dividends and late publication, for static and point-in-time universes.
   - Retrospective diagnostics need the whole history: `member_without_data`, `action_without_bars`,
     `membership_non_session`, `calendar_session_no_data` and similar. They have no `known_at`, can stop a run,
     and are refused as `exclude` policies.
   - Evidence that a session is overdue comes only from later sessions. Staggered publication times across
     symbols on the same day are therefore not gaps.
-  - Sequence checks assume each symbol's bars are published in date order. A violation is itself reported as
-    `availability_out_of_order`.
+  - Out-of-order publication is reported as `availability_out_of_order` and handled by the epochs above.
 - **Policies.** `QualityPolicy` maps each check to `stop`, `exclude`, `flag` or `ignore`.
   - Defaults by severity: critical is stop, error is exclude, warning and info are flag.
   - `exclude` makes a symbol ineligible from `known_at`, never retroactively. Ineligibility lasts until
@@ -193,23 +230,28 @@ not extend it.
     - a callable receiving a `DecisionContext`: decision time, eligible symbols, positions, cash, value,
       decision prices, and `view`, a point-in-time `MarketData` view. It returns target weights, or None for
       no rebalance.
-  - Targets supplied as a precomputed frame are trusted to be point-in-time. The callable interface enforces it
-    structurally, because the view raises `LookAheadError`.
+  - A precomputed frame cannot be checked for look-ahead. Such runs carry the assumption "precomputed targets: their
+    point-in-time provenance is not verified". Use a callable for anything that will be compared or ranked.
 - **Timeline of each session.**
   - At the open, in order: splits, then dividends, then delisting settlements, then next-open fills.
   - At the close: next-close fills, then marking to market and the identity checks.
   - At the close plus `decision_lag`: the decision.
-  - `execution_time > decision_time` is enforced for every order, and the configuration is rejected if the lag
-    would reach the next execution.
+  - `execution_time > decision_time` is enforced for every order, and a lag that does not end before the
+    next session's open is rejected in both execution modes. Otherwise events at that open would be missed.
 - **Information rules.**
   - **Sizing:** target shares = floor_lot(w × V_dec / P_dec).
-    - P_dec is the latest valid raw close with `available_at <= decision_time`, converted to the current share
-      basis.
+    - P_dec is the latest coherent raw close with `available_at <= decision_time`, converted to the current share
+      basis through the splits announced by then.
     - V_dec is cash plus holdings at those prices.
   - **Volume cap:** the participation cap applies to the *decision bar's* volume. The execution day's volume,
-    close, high and low are never used for the order or its fill.
-  - **Fill price:** the raw open (or raw close) of the execution session. If that bar is missing or its price is
-    not finite and positive, the order is `unfilled` ("no execution price").
+    close, high and low are never used to decide or size the order, or to price it.
+  - **Fill price:** the raw open (or raw close) of the execution session.
+  - **Admissible execution record.** A fill needs evidence that a trade was possible: a bar published by the evidence
+    deadline, finite positive OHLC, low <= open and close <= high, and volume > 0. Otherwise the order stays `unfilled`
+    with the reason. No quality policy can override this, so flagging a defect never makes it tradable.
+  - A coherent but suspicious price remains executable and is reported by the quality engine.
+  - A fill above the session's whole reported volume is kept and disclosed as an assumption. Set `participation_cap`.
+  - **Marks** need a published, coherent bar; zero volume is acceptable. Otherwise the last mark is kept and is `stale`.
 - **Order handling.**
   - Sells execute before buys, symbols in sorted order.
   - Buys that exceed cash, including costs, are scaled down together and rounded down to whole lots. If minimum
@@ -224,6 +266,13 @@ not extend it.
     - slippage = bps × notional;
     - all three are scaled by `cost_multiplier`.
   - `run_cost_scenarios` runs 0×, 1×, 2× and 3× as independent full simulations from the initial cash.
+    - It takes a target frame or `strategy_factory(seed)`, which must build a new strategy for each scenario with the same
+      seed. A strategy instance is refused, and so is a factory that returns the same instance twice.
+    - The first scenario is simulated again at the end with another new strategy and must reproduce exactly. This detects
+      state shared through classes, globals or files, and unseeded randomness, unless it leaves that scenario unchanged.
+    - `BacktestResult.identity` holds digests of data, calendar, quality decision, delistings, configuration and targets.
+      Reports refuse scenarios that differ in anything but the cost multiplier, and results of a bare strategy instance.
+      A factory is identified by name and seed, so two different factories with one name are not told apart.
   - `cost_addback_value` = net value + cumulative costs. This is accounting attribution, not a cost-free
     portfolio. The gross portfolio is the 0× simulation (see "Performance metrics").
 - **Amended in task 5.** `gross_value` was renamed `cost_addback_value`, and the misleading `gross_return` was
@@ -235,29 +284,44 @@ not extend it.
     lieu.
   - **Dividends:** credited once at the ex-date open, on shares held at the prior close and after any same-day
     split. Shares bought at the ex-date open are not entitled.
+  - **Announced after the ex-date open:**
+    - Dividend: the ex-date holding is entitled, and the cash is booked at the first open after the announcement, even if
+      the shares were sold meanwhile. Until then neither cash nor value contains it. This understates value for a
+      while, but it never spends money nobody knew about.
+    - Split: if a position or an order is affected, the run stops with `UnobservableActionError`, because the share count
+      is unknowable. Correct the announcement time or exclude the symbol.
+  - A dividend that is not below the last price stops the run.
 - **Delisting.**
-  - A delisting is identified in one of two ways:
-    - the symbol's last membership interval ends before the data ends and no later bars exist (bars continuing
-      after the end mean an index exit, not a delisting);
-    - an explicit `delistings` table.
-  - The position settles at the open of the first session after the last listed session. The strategy cannot
-    exit earlier on knowledge of the delisting, because eligibility on the last day is still true.
-  - Proceeds are verified proceeds when given. Otherwise `DelistingPolicy` applies:
-    - `last_close` (the frozen-spec default), always recorded as an assumption;
-    - `recovery` with a fraction, where 0 means bankruptcy and total loss.
-  - Without delisting information, a symbol whose bars stop is valued at its last close, and that is flagged as
-    an assumption.
+  - **Explicit evidence:** a `delistings` row settles at the first open after `last_date` at which it is known
+    (`available_at`).
+  - **Presumption:** a held symbol whose membership has ended and that has no bar for the session by its evidence deadline is
+    presumed delisted at that session. Later bars do not undo this. A vendor gap right after an index exit looks the same at
+    that time, so every presumption is recorded as an assumption. `infer_from_membership=False` turns it off.
+  - Bars that continue after the membership end mean an index exit: the position is sold as ineligible.
+  - **Proceeds** are verified proceeds once known. Until then `DelistingPolicy` gives an *estimate*:
+    - `last_close` (the frozen-spec default) or `recovery` with a fraction, where 0 is a total loss;
+    - `unverified="cash"` (the frozen-spec convention) books the estimate as cash. `"claim"` keeps it apart in
+      `delisted_claims`: valued, but neither spendable nor tradable until proceeds are verified. Prefer `"claim"` for research.
+    - Verified proceeds that arrive after an estimate was booked are applied as `delisting_true_up`. The run stops if the
+      difference has already been spent.
+  - The strategy cannot exit earlier on knowledge of the delisting.
+  - **End of sample:** pending settlements, unannounced dividends, claims and positions whose membership has just ended are
+    listed in `BacktestResult.unsettled`, and the terminal value is flagged.
+  - Without any delisting information, a symbol whose bars stop stays at its last mark, flagged as stale.
 - **Quality integration.**
   - Stop findings refuse the run.
   - At every decision time, symbols that are excluded or not members are ineligible: new buys are `rejected`.
   - Held ineligible positions are exited at the next execution. This is checked every session, including
     sessions without new targets. `ineligible_action="hold"` freezes them instead.
-  - A `QualityDecision` computed for other data is refused.
+  - A `QualityDecision` computed for other data or with another calendar is refused.
 - **Accounting identities, checked every session.** A violation raises `AccountingError`.
   - V = cash + holdings.
   - V − V0 = realised + unrealised + dividends − costs. Realised P&L includes delisting settlements, and average
     cost excludes transaction costs.
   - Cash ≥ 0 and shares ≥ 0.
+  - `BacktestResult.marks` records for each held position and session the shares, average cost, mark, its source session and
+    publication time, and its status (`close`, `stale`, `claim`). Trades, events and marks replay the whole ledger,
+    including unrealised P&L.
   - Tests also check that cash equals the initial cash plus all trade, cost, dividend and settlement flows.
 - **Ground truth.**
   - With zero costs, the daily value change of a held synthetic position equals holdings × (exp(r_t) − 1),
@@ -265,8 +329,8 @@ not extend it.
   - A future-data perturbation test changes every price after a cut date (and the execution day's close and
     volume). Orders decided up to the cut, trades executed up to the next open, and values up to the cut all
     remain identical.
-- **Performance.** A monthly rebalance of 50 symbols over 10 years takes about 2 s. Callable strategies that
-  build a view at every decision are slower, because view construction scales with the data size.
+- **Performance.** Every decision copies the visible history, which is the price of isolation: about 8 ms per decision at
+  130,000 bars. A callable on 50 symbols over 10 years takes about 25 s (2 s before the audit).
 
 ## Performance metrics (task 5)
 - **Notation.** V_0 is the initial capital, V_t the portfolio value after period t, n the number of return
@@ -297,13 +361,16 @@ not extend it.
 - **Rates.** The risk-free rate f and the minimum acceptable return m are annual effective rates, converted with
   (1 + R)^(1/P) − 1. A per-period Series with exactly the returns' index can be given instead. Both default to 0.
 - **Drawdowns.**
-  - E starts at the initial capital, so a loss in the first period counts.
-  - An episode runs from the peak to the first period back at that peak (relative tolerance 1e-12).
+  - E is the portfolio value itself, not the recompounded returns. It starts at the initial capital, so a loss in the first
+    period counts, and it runs to the last valuation, also after a complete loss.
+  - An episode runs from the last observation at the peak to the first period back at that peak (relative tolerance 1e-12).
   - If the peak is not regained, the episode is marked unrecovered, its duration runs to the last observation, and
     the time to recovery is undefined.
   - The report gives the deepest episode, the longest episode and the current drawdown. All episodes are in
     `MetricsReport.drawdowns`.
 - **Undefined values.** They are NaN, never 0 or infinity. `MetricsReport.undefined` gives the reason for each.
+  The sensitivity table has an `undefined` column with the same reasons. Calculations are scaled, or use logarithms, so that
+  large finite values do not overflow. Period returns outside the floating-point range raise.
   A dispersion of at most 1e-12 per period counts as zero, because rounding makes constant returns differ slightly.
 - **Complete loss.** Total return and CAGR are −1 and the maximum drawdown is 1. Return statistics use the periods
   up to and including the loss, because later returns are 0/0.
@@ -325,11 +392,12 @@ not extend it.
   special distributions.
 - Dividend adjustment uses the last available prior close, even across a data gap. Gaps are flagged by the
   quality report.
+- Strategies run in-process: accidental look-ahead is prevented, deliberate evasion is not (see "Information boundaries").
+- A daily bar confirms a fill only after the session. Fills at the open therefore use knowledge of the whole session to
+  decide that a trade was *impossible*, never to choose or price it.
 - Quality checks are daily-bar heuristics. A defect that looks like ordinary market behaviour (for example a
   small wrong price inside the jump threshold) cannot be detected. Thresholds are configurable and documented,
   not calibrated to a specific market.
-- Under out-of-order publication, return-based checks use the date-ordered history. Such data is flagged, and
-  point-in-time equivalence is guaranteed only for in-order publication.
 - **Backtester scope:**
   - Long-only, with no leverage, short sales, borrow or financing costs, and no interest on cash.
   - Parametric costs only: no market-impact model, queue or order book. Fills are at the open or close with no

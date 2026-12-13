@@ -138,9 +138,13 @@ def test_late_announced_split_is_suspicious_until_announced():
     ann = "2020-06-03T15:00:00Z"
     d = synth(announcements=[("SYN0", "2020-06-01", "split", ann)])
     r = run(d)
+    # Before the announcement the move can only be called unexplained. (Audit F03: labelling it "explained late" from
+    # the bar's own close used the future announcement.)
+    jump = r.findings[r.findings.check == "unexplained_jump"].iloc[0]
+    assert jump["known_at"] == CAL.session_close("2020-06-01") and jump["resolved_at"] == utc(ann)
     late = r.findings[r.findings.check == "jump_explained_late"].iloc[0]
-    assert late["known_at"] == CAL.session_close("2020-06-01") and late["resolved_at"] == utc(ann)
-    dec = r.apply(QualityPolicy(overrides={"jump_explained_late": "exclude"}))
+    assert late["known_at"] == utc(ann)
+    dec = r.apply(QualityPolicy(overrides={"unexplained_jump": "exclude"}))
     assert "SYN0" not in dec.eligible_symbols(utc("2020-06-02 21:00"))
     assert "SYN0" in dec.eligible_symbols(utc(ann))
     assert ("action_announced_late", "SYN0", "2020-06-01") in keys(r, "info")
@@ -334,3 +338,102 @@ def test_remaining_checks_non_session_bar_and_action_context():
     assert ("action_without_prior_close", "SYN1", "2020-01-02") in k
     tested = {c for c, _, _ in k} | {c for c, _, _ in keys(r, "info")}
     assert {"non_session_bar", "action_outside_membership", "action_without_prior_close"} <= tested
+
+
+# ----------------------------------------------------------------------------------------------- audit 131ed61 regressions
+
+def messy_market(seed, n=45, symbols=("A", "B", "C")):
+    """Random market with gaps, frozen runs, jumps, reversals, splits, dividends, defects and late publication."""
+    rng = np.random.default_rng(seed)
+    days = CAL.sessions("2024-01-02", "2024-06-28")[:n]
+    bars, acts = [], []
+    for sym in symbols:
+        px = 100.0
+        for i, d in enumerate(days):
+            u = rng.random()
+            if u < 0.04 and i > 1:
+                r = float(rng.choice([2.0, 0.5, 3.0]))
+                px /= r
+                acts.append((sym, d, "split", r, i))
+            elif u < 0.08 and i > 1:
+                acts.append((sym, d, "dividend", float(rng.choice([0.02, 0.2, 1.1])) * px, i))
+            move = rng.choice([0.0, 0.01, -0.01, 0.3, -0.3], p=[0.45, 0.2, 0.2, 0.075, 0.075])
+            last, px = px, px * np.exp(move)
+            if rng.random() < 0.1:
+                continue                                                   # missing bar
+            o = last if move == 0.0 else px
+            row = [sym, d, o, max(o, px), min(o, px), px, float(rng.choice([0.0, 100.0], p=[0.4, 0.6]))]
+            if rng.random() < 0.03:
+                row[int(rng.integers(2, 6))] = float(rng.choice([np.nan, -1.0, np.inf]))
+            delay = pd.Timedelta(hours=float(rng.choice([0, 0, 0, 0, 1, 30, 100, 400])))
+            bars.append((*row, CAL.session_close(d) + delay))
+    b = pd.DataFrame(bars, columns=["symbol", "date", "open", "high", "low", "close", "volume", "available_at"])
+    rows = [(s, d, k, v, CAL.session_open(d) + pd.Timedelta(hours=float(rng.choice([-72, -72, 0, 5, 50, 300]))))
+            for s, d, k, v, _ in acts]
+    a = pd.DataFrame(rows, columns=["symbol", "ex_date", "kind", "value", "available_at"]) if rows else None
+    m = pd.DataFrame({"symbol": list(symbols), "start_date": [days[0], days[0], days[5]],
+                      "end_date": [pd.NaT, days[n // 2], pd.NaT]})
+    return b, a, m
+
+
+def active_findings(report, t):
+    f = report.findings
+    on = f[f["pit"] & (f["known_at"] <= t) & (f["resolved_at"].isna() | (t < f["resolved_at"]))]
+    return sorted((r.check, r.symbol, str(r.date), r.detail) for r in on.itertuples())
+
+
+@pytest.mark.parametrize("static", [False, True])
+@pytest.mark.parametrize("seed", range(8))
+def test_findings_at_t_depend_only_on_records_published_by_t(seed, static):
+    """Prefix invariance of every point-in-time finding, not only of the resulting eligibility (F02, F03)."""
+    b, a, m = messy_market(seed)
+    m = None if static else m
+    full = assess(b, a, m)
+    instants = pd.DatetimeIndex(sorted(set(b["available_at"]) | set(a["available_at"])))
+    for t in instants[:: max(1, len(instants) // 40)]:
+        known = assess(b[b["available_at"] <= t], a[a["available_at"] <= t], m)
+        got, want = active_findings(full, t), active_findings(known, t)
+        strip = lambda fs: [x if x[0] != "missing_bar" else x[:3] for x in fs]  # its audit detail names the resolution
+        assert strip(got) == strip(want), t
+
+
+def test_later_volume_does_not_backdate_a_stale_label():
+    # Frozen on D1..D4: zero volume until D4, when 500 shares trade. Until then it is a non-trading run (F02).
+    days = CAL.sessions("2024-01-08", "2024-01-16")
+    vol = [1000, 0, 0, 0, 500, 1000, 1000]
+    b = pd.DataFrame({"symbol": "A", "date": days, "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0,
+                      "volume": np.array(vol, dtype=float), "available_at": CAL.session_closes(days)})
+    f = assess(b, membership=pd.DataFrame({"symbol": ["A"], "start_date": [days[0]], "end_date": [pd.NaT]})).findings
+    halt, stale = f[f.check == "no_trading_run"].iloc[0], f[f.check == "stale_prices"].iloc[0]
+    assert (halt["known_at"], halt["resolved_at"]) == (CAL.session_close(days[3]), CAL.session_close(days[4]))
+    assert stale["known_at"] == CAL.session_close(days[4])
+
+
+def test_plausible_prices_are_flagged_not_excluded_by_default():
+    # 100 -> 80 -> 100 fits real volatility: suspicious, reported, but never a default exclusion (F16).
+    days = CAL.sessions("2024-01-08", "2024-01-11")
+    px = np.array([100.0, 80.0, 100.0, 60.0])
+    b = pd.DataFrame({"symbol": "A", "date": days, "open": px, "high": px, "low": px, "close": px, "volume": 1000.0,
+                      "available_at": CAL.session_closes(days)})
+    r = assess(b, membership=pd.DataFrame({"symbol": ["A"], "start_date": [days[0]], "end_date": [pd.NaT]}))
+    spike = r.findings[r.findings.check == "spike_reversal"].iloc[0]
+    assert spike["known_at"] == CAL.session_close(days[2])  # not before the reversal exists
+    assert r.apply().exclusions.empty
+    strict = r.apply(QualityPolicy(overrides={"spike_reversal": "exclude"}))
+    # between the spike and its reversal the symbol is still eligible (the audit's surviving mutation)
+    assert strict.eligible_symbols(CAL.session_close(days[1])) == ["A"]
+    assert strict.eligible_symbols(CAL.session_close(days[2])) == []
+    for name, c in CHECKS.items():
+        assert c.structural or QualityPolicy().action_for(name) != "exclude"
+
+
+def test_actions_on_sessions_without_a_bar_are_replayed_into_the_next_return():
+    # Close 100; 2:1 split on a session with no bar; then a 5.00 dividend and a close of 45: 2 x (45 + 5) / 100 = 1.
+    days = CAL.sessions("2024-01-08", "2024-01-10")
+    b = pd.DataFrame({"symbol": "A", "date": days[[0, 2]], "open": [100.0, 45.0], "high": [100.0, 45.0],
+                      "low": [100.0, 45.0], "close": [100.0, 45.0], "volume": 1000.0,
+                      "available_at": CAL.session_closes(days[[0, 2]])})
+    a = pd.DataFrame({"symbol": "A", "ex_date": days[[1, 2]], "kind": ["split", "dividend"], "value": [2.0, 5.0],
+                      "available_at": CAL.session_opens(days[[1, 2]])})
+    f = assess(b, a, pd.DataFrame({"symbol": ["A"], "start_date": [days[0]], "end_date": [pd.NaT]})).findings
+    assert "corporate_action_mismatch" not in set(f.check) and "explained_by_corporate_action" in set(f.check)

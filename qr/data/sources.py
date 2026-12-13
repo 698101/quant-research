@@ -26,6 +26,7 @@ import platform
 import re
 import shutil
 from abc import ABC, abstractmethod
+from functools import lru_cache
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
@@ -36,7 +37,7 @@ from .calendar import TradingCalendar, to_session_date
 from .model import (ACTION_COLUMNS, BAR_COLUMNS, MEMBERSHIP_COLUMNS, PRICE_FIELDS, SchemaError,
                     availability_at_close, validate_actions, validate_bars, validate_membership)
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 
 # =========================================================================== provenance and fingerprints
@@ -124,11 +125,20 @@ class SourceData:
     actions: pd.DataFrame
     membership: pd.DataFrame | None
     provenance: Provenance
-    truth: dict | None = None  # synthetic only: known scenario events and economic returns (not fingerprinted)
+    truth: dict | None = None  # synthetic only: known scenario events and economic returns (TRUTH_COLUMNS)
 
     @property
     def fingerprint(self) -> str:
         return self.provenance.content_fingerprint
+
+    @property
+    def truth_fingerprint(self) -> str | None:
+        """Digest of the ground truth, separate from the market-data fingerprint (truth is not an input)."""
+        return None if self.truth is None else sha256_bytes(canonical_json(
+            {k: frame_fingerprint(v) for k, v in self.truth.items()}).encode())
+
+
+TRUTH_COLUMNS = {"events": ("kind", "symbol", "date", "detail"), "log_returns": ("symbol", "date", "log_return")}
 
 
 def make_source_data(source: str, descriptor: dict, bars, actions, membership, truth=None) -> SourceData:
@@ -136,6 +146,11 @@ def make_source_data(source: str, descriptor: dict, bars, actions, membership, t
     actions = validate_actions(actions)
     membership = validate_membership(membership)
     canonical_json(descriptor)  # must be serialisable
+    if truth is not None and {k: tuple(v.columns) for k, v in truth.items()} != TRUTH_COLUMNS:
+        raise SchemaError(f"truth must hold exactly the tables {TRUTH_COLUMNS}")
+    if truth is not None:  # fixed types, also for empty tables, so the fingerprint survives storage
+        kinds = {"date": "datetime64[ns]", "log_return": "float64"}
+        truth = {k: v.astype({c: kinds.get(c, str) for c in v.columns}) for k, v in truth.items()}
     prov = Provenance(source, descriptor, content_fingerprint(bars, actions, membership), environment())
     return SourceData(bars, actions, membership, prov, truth)
 
@@ -213,10 +228,12 @@ def cache_key(source: str, descriptor: dict) -> str:
 # =========================================================================== strict CSV parsing
 
 MISSING_TOKENS = frozenset({"", "NA", "NaN", "nan"})
-_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+# Used with fullmatch: `$` would accept a trailing newline, and `\d` would accept non-ASCII digits.
+_FLOAT_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _INF = {"inf": np.inf, "+inf": np.inf, "-inf": -np.inf}
-_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_INSTANT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$")
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_INSTANT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,9})?)?"
+                         r"(?:Z|[+-][0-9]{2}:[0-9]{2})")
 
 
 def _read_csv_bytes(raw: bytes, what: str, required, optional=()) -> dict[str, list[str]]:
@@ -245,7 +262,7 @@ def _parse_floats(tokens, what, col) -> np.ndarray:
     for i, t in enumerate(tokens):
         if t in MISSING_TOKENS:
             out[i] = np.nan
-        elif _FLOAT_RE.match(t):
+        elif _FLOAT_RE.fullmatch(t):
             out[i] = float(t)
         elif t.lower() in _INF:
             out[i] = _INF[t.lower()]
@@ -259,7 +276,7 @@ def _parse_dates(tokens, what, col, allow_missing=False) -> pd.Series:
     for i, t in enumerate(tokens):
         if t == "" and allow_missing:
             vals.append(None)
-        elif _DATE_RE.match(t):
+        elif _DATE_RE.fullmatch(t):
             vals.append(t)
         else:
             raise SchemaError(f"{what} line {i + 2}: {col}={t!r} is not a YYYY-MM-DD date")
@@ -272,7 +289,7 @@ def _parse_dates(tokens, what, col, allow_missing=False) -> pd.Series:
 def _parse_instants(tokens, what, col) -> pd.Series:
     vals = []
     for i, t in enumerate(tokens):
-        if not _INSTANT_RE.match(t):
+        if not _INSTANT_RE.fullmatch(t):
             raise SchemaError(f"{what} line {i + 2}: {col}={t!r} must be ISO 8601 with an explicit UTC offset")
         try:
             vals.append(pd.Timestamp(t).tz_convert("UTC"))
@@ -492,13 +509,26 @@ def _symbol_seed(symbol: str) -> int:
     return int.from_bytes(hashlib.sha256(symbol.encode("utf-8")).digest()[:8], "little")
 
 
+@lru_cache(maxsize=1)
+def generator_identity() -> dict:
+    """Identity of the numerical stack that generates synthetic data.
+
+    Exact floats depend on numpy's `exp` implementation, which varies with the version, platform and CPU. The probe
+    digest identifies that behaviour directly, so data generated by different stacks never share a cache key.
+    """
+    z = np.random.Generator(np.random.PCG64(np.random.SeedSequence(0))).standard_normal(4096)
+    probe = np.concatenate([z, np.exp(z * 0.02), np.cumprod(np.exp(z * 0.02)), np.sqrt(np.abs(z))])
+    return {"algorithm": 1, "numpy": np.__version__, "numeric_probe": sha256_bytes(probe.astype("<f8").tobytes())}
+
+
 class SyntheticSource(PriceSource):
     """Deterministic synthetic market. Each symbol has its own random stream keyed by (seed, symbol), so adding
     or removing a symbol, or changing scenario events, does not change any other symbol's draws.
 
-    Determinism: numpy's PCG64 bit stream is stable; `standard_normal` and libm `exp` are deterministic within
-    one environment. Across numpy versions or platforms float results may differ in the last bits; check those
-    with `compare_logical(..., rtol=...)` rather than byte identity.
+    Determinism: numpy's PCG64 bit stream is stable; `standard_normal` and `exp` are deterministic within one
+    environment. Across numpy versions or platforms float results may differ in the last bits. The descriptor, and so
+    the cache key, therefore includes `generator_identity()`: one key always means one exact content. Use
+    `compare_logical(..., rtol=...)` across stacks, and one archived dataset for all strategy comparisons.
     """
 
     name = "synthetic"
@@ -507,7 +537,7 @@ class SyntheticSource(PriceSource):
         self.config = config
 
     def descriptor(self) -> dict:
-        return {"config": self.config.to_dict()}
+        return {"config": self.config.to_dict(), "generator": generator_identity()}
 
     def _read(self):
         cfg = self.config
@@ -527,8 +557,9 @@ class SyntheticSource(PriceSource):
         announced = {(s, to_session_date(d), k): pd.Timestamp(t).tz_convert("UTC")
                      for s, d, k, t in cfg.announcements}
         for sym in cfg.symbols:
-            first = max([at(d, "listings") for s, d in cfg.listings if s == sym], default=0)
-            last = min([at(d, "delistings") for s, d in cfg.delistings if s == sym], default=len(sessions) - 1)
+            listed = [at(d, "listings") for s, d in cfg.listings if s == sym]
+            delisted = [at(d, "delistings") for s, d in cfg.delistings if s == sym]
+            first, last = max(listed, default=0), min(delisted, default=len(sessions) - 1)
             if last <= first:
                 raise ValueError(f"{sym}: listing window is empty")
             n = len(sessions)
@@ -570,10 +601,11 @@ class SyntheticSource(PriceSource):
             lr = r[w].copy()
             lr[0] = np.nan  # no prior listed close
             ret_parts.append(pd.DataFrame({"symbol": sym, "date": dates, "log_return": lr}))
-            mem_rows.append((sym, sessions[first], sessions[last] if last < len(sessions) - 1 else pd.NaT))
-            if first > 0:
+            mem_rows.append((sym, sessions[first], sessions[last] if delisted else pd.NaT))
+            # a requested event is recorded even when it falls on the boundary of the sample
+            if listed:
                 events.append(("listing", sym, sessions[first], ""))
-            if last < len(sessions) - 1:
+            if delisted:
                 events.append(("delisting", sym, sessions[last], ""))
             for kind, idx_arr in (("dividend", np.flatnonzero(q)), ("split", np.flatnonzero(ratio != 1))):
                 for i in idx_arr:
@@ -674,12 +706,16 @@ def _pyarrow():
 class DataCache:
     """Local store of `SourceData`, one directory per cache key.
 
-    Each entry holds the frames and `manifest.json` (file sha256, content fingerprint, provenance). Loading
-    verifies the file hashes and recomputes the content fingerprint; any mismatch raises CacheIntegrityError.
+    Each entry holds the frames (including synthetic ground truth) and `manifest.json` (file sha256, content and
+    truth fingerprints, provenance). Loading accepts only regular files inside the entry, never links. It verifies the
+    hash of the same bytes it parses and recomputes the fingerprints; any mismatch raises CacheIntegrityError.
+    The manifest lies beside the data, so this detects corruption and accidental modification. It does not prove
+    origin: someone who can rewrite both can forge an entry. Compare with a separately kept fingerprint for that.
     Entries are written to a temporary directory and renamed into place, so a crash never leaves a partial entry.
     """
 
-    TABLES = {"bars": BAR_COLUMNS, "actions": ACTION_COLUMNS, "membership": MEMBERSHIP_COLUMNS}
+    TABLES = {"bars": BAR_COLUMNS, "actions": ACTION_COLUMNS, "membership": MEMBERSHIP_COLUMNS,
+              **{f"truth_{k}": v for k, v in TRUTH_COLUMNS.items()}}
 
     def __init__(self, root, fmt: str = "auto"):
         if fmt not in ("auto", "parquet", "csv"):
@@ -710,14 +746,15 @@ class DataCache:
         tmp.mkdir()
         files = {}
         for name in self.TABLES:
-            df = getattr(data, name)
+            df = (data.truth or {}).get(name[6:]) if name.startswith("truth_") else getattr(data, name)
             if df is None:
                 continue
             fname = f"{name}.{self.fmt}"
             (_write_parquet if self.fmt == "parquet" else _write_csv)(df, tmp / fname)
             files[name] = {"file": fname, "sha256": file_sha256(tmp / fname)}
         manifest = {"format_version": FORMAT_VERSION, "cache_key": key, "format": self.fmt, "files": files,
-                    "content_fingerprint": data.fingerprint, "provenance": data.provenance.to_dict()}
+                    "content_fingerprint": data.fingerprint, "truth_fingerprint": data.truth_fingerprint,
+                    "provenance": data.provenance.to_dict()}
         (tmp / "manifest.json").write_bytes((json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode())
         try:
             os.replace(tmp, final)
@@ -727,10 +764,16 @@ class DataCache:
                 raise
         return key
 
+    def _entry_bytes(self, key: str, fname: str) -> bytes:
+        """Contents of a regular file that really lies in the entry directory (no symlinks or junctions)."""
+        path = self.entry(key) / fname
+        if path.is_symlink() or path.resolve() != self.root.resolve() / key / fname or not path.is_file():
+            raise CacheIntegrityError(f"cache entry {key[:12]}: {fname} is missing or not a regular file in the entry")
+        return path.read_bytes()
+
     def load(self, key: str) -> SourceData:
-        d = self.entry(key)
         try:
-            manifest = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+            manifest = json.loads(self._entry_bytes(key, "manifest.json").decode("utf-8"))
         except (OSError, ValueError) as exc:
             raise CacheIntegrityError(f"cache entry {key[:12]}: unreadable manifest ({exc})") from None
         if manifest.get("cache_key") != key or manifest.get("format_version") != FORMAT_VERSION:
@@ -746,16 +789,24 @@ class DataCache:
                 continue
             if manifest.get("format") not in ("parquet", "csv") or info.get("file") != f"{name}.{manifest['format']}":
                 raise CacheIntegrityError(f"cache entry {key[:12]}: unexpected file entry for {name}")
-            path = d / info["file"]
-            if not path.is_file() or file_sha256(path) != info["sha256"]:
+            raw = self._entry_bytes(key, info["file"])
+            if sha256_bytes(raw) != info["sha256"]:
                 raise CacheIntegrityError(f"cache entry {key[:12]}: {info['file']} is missing or modified")
-            frames[name] = (_read_parquet if manifest["format"] == "parquet" else _read_csv)(path, name)
+            frames[name] = (_read_parquet if manifest["format"] == "parquet" else _read_csv)(raw, name)
         if frames["actions"] is None:
             raise CacheIntegrityError(f"cache entry {key[:12]}: actions table missing")
-        out = make_source_data(prov.source, prov.descriptor, frames["bars"], frames["actions"], frames["membership"])
+        truth = {k: frames[f"truth_{k}"] for k in TRUTH_COLUMNS}
+        if any(v is None for v in truth.values()):
+            if any(v is not None for v in truth.values()):
+                raise CacheIntegrityError(f"cache entry {key[:12]}: incomplete truth tables")
+            truth = None
+        out = make_source_data(prov.source, prov.descriptor, frames["bars"], frames["actions"], frames["membership"],
+                               truth)
+        if out.truth_fingerprint != manifest.get("truth_fingerprint"):
+            raise CacheIntegrityError(f"cache entry {key[:12]}: truth fingerprint mismatch")
         if out.fingerprint != manifest["content_fingerprint"] or out.fingerprint != prov.content_fingerprint:
             raise CacheIntegrityError(f"cache entry {key[:12]}: content fingerprint mismatch")
-        return SourceData(out.bars, out.actions, out.membership, prov, None)
+        return SourceData(out.bars, out.actions, out.membership, prov, out.truth)
 
     def get_or_load(self, source: PriceSource) -> SourceData:
         """Return cached data for `source`, loading and storing it first if absent."""
@@ -786,11 +837,13 @@ def _write_parquet(df: pd.DataFrame, path: Path) -> None:
     pa.parquet.write_table(table, path, compression="snappy")
 
 
-def _read_parquet(path: Path, name: str) -> pd.DataFrame:
+def _read_parquet(raw: bytes, name: str) -> pd.DataFrame:
     pa = _pyarrow()
-    df = pa.parquet.read_table(path).to_pandas()
+    if pa is None:
+        raise RuntimeError("pyarrow is not installed")
+    df = pa.parquet.read_table(pa.BufferReader(raw)).to_pandas()
     if list(df.columns) != list(DataCache.TABLES[name]):
-        raise CacheIntegrityError(f"{path.name}: unexpected columns")
+        raise CacheIntegrityError(f"{name}: unexpected columns")
     return df
 
 
@@ -815,8 +868,8 @@ def _write_csv(df: pd.DataFrame, path: Path) -> None:
     path.write_bytes(buf.getvalue().encode("utf-8"))
 
 
-def _read_csv(path: Path, name: str) -> pd.DataFrame:
-    cols = _read_csv_bytes(path.read_bytes(), path.name, DataCache.TABLES[name])
+def _read_csv(raw: bytes, name: str) -> pd.DataFrame:
+    cols = _read_csv_bytes(raw, name, DataCache.TABLES[name])
     if name == "bars":
         out = {"symbol": _parse_symbols(cols["symbol"], name), "date": _parse_dates(cols["date"], name, "date")}
         for c in (*PRICE_FIELDS, "volume"):
@@ -826,6 +879,12 @@ def _read_csv(path: Path, name: str) -> pd.DataFrame:
         out = {"symbol": _parse_symbols(cols["symbol"], name), "ex_date": _parse_dates(cols["ex_date"], name, "ex_date"),
                "kind": cols["kind"], "value": _parse_floats(cols["value"], name, "value"),
                "available_at": _parse_instants(cols["available_at"], name, "available_at")}
+    elif name == "truth_events":
+        out = {"kind": cols["kind"], "symbol": _parse_symbols(cols["symbol"], name),
+               "date": _parse_dates(cols["date"], name, "date"), "detail": cols["detail"]}
+    elif name == "truth_log_returns":
+        out = {"symbol": _parse_symbols(cols["symbol"], name), "date": _parse_dates(cols["date"], name, "date"),
+               "log_return": _parse_floats(cols["log_return"], name, "log_return")}
     else:
         out = {"symbol": _parse_symbols(cols["symbol"], name),
                "start_date": _parse_dates(cols["start_date"], name, "start_date"),

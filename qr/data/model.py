@@ -5,6 +5,9 @@ Invariants enforced here (violations raise; nothing is silently repaired):
   served before the information existed.
 - A point-in-time view never returns a bar whose `available_at` is later than the view's `as_of`. A request that
   reaches past what is knowable raises `LookAheadError` instead of returning a silently truncated answer.
+- A view is detached: it holds copies of the knowable rows only, and no reference to the full dataset. It cannot
+  even tell that an unpublished bar exists. This prevents accidental look-ahead. It is not a sandbox against
+  hostile Python code running in the same process.
 - Raw prices (executable) and adjusted prices (for signals) are separate columns. Adjusted prices are computed only
   from actions already announced *and* already effective at `as_of`.
 
@@ -191,7 +194,9 @@ def adjustment_factors(bars: pd.DataFrame, actions: pd.DataFrame) -> pd.DataFram
     For an action with ex_date e, every bar dated before e is multiplied by:
       split with ratio r:      price x 1/r,  volume x r
       dividend D:              price x (1 - D / P),  where P is the last raw close before e expressed in the
-                               share basis in force on e (P = close / r when a split shares the ex_date)
+                               share basis in force on e: close / (product of the ratios of every split with
+                               ex_date after that close's date and up to and including e, so a split on a
+                               session without a bar is accounted for)
     Factors compound over all given actions. The adjusted series therefore has total-return semantics with the
     dividend reinvested at P - D. Raises AdjustmentError when a dividend factor is undefined (missing or
     non-positive prior close, or D >= P) and earlier bars would need it.
@@ -204,6 +209,8 @@ def adjustment_factors(bars: pd.DataFrame, actions: pd.DataFrame) -> pd.DataFram
             continue
         dates = bars["date"].to_numpy()[rows]
         closes = bars["close"].to_numpy()[rows]
+        sp = acts[acts["kind"] == "split"]
+        split_dates, split_values = sp["ex_date"].to_numpy(), sp["value"].to_numpy()
         for ex_date, group in acts.groupby("ex_date", sort=True):
             before = dates < np.datetime64(ex_date, "ns")
             if not before.any():
@@ -212,10 +219,12 @@ def adjustment_factors(bars: pd.DataFrame, actions: pd.DataFrame) -> pd.DataFram
             m_price, m_volume = 1.0 / ratio, ratio
             div = group.loc[group["kind"] == "dividend", "value"]
             if len(div):
-                prev = closes[before][np.argmax(dates[before])]
+                last = np.argmax(dates[before])
+                prev = closes[before][last]
                 if not np.isfinite(prev) or prev <= 0:
                     raise AdjustmentError(f"{sym}: dividend on {ex_date.date()} needs a valid prior close, got {prev}")
-                prev_basis = prev / ratio
+                between = (split_dates > dates[before][last]) & (split_dates <= np.datetime64(ex_date, "ns"))
+                prev_basis = prev / float(np.prod(split_values[between]))
                 d = float(div.iloc[0])
                 if d >= prev_basis:
                     raise AdjustmentError(f"{sym}: dividend {d} on {ex_date.date()} >= prior close {prev_basis}")
@@ -263,6 +272,10 @@ class MarketData:
         self._actions = validate_actions(actions)
         self._action_effective = self.calendar.session_opens(self._actions["ex_date"])
 
+    def _known_actions(self, as_of: pd.Timestamp) -> np.ndarray:
+        """Actions announced and effective at `as_of`."""
+        return (self._actions["available_at"] <= as_of).to_numpy() & np.asarray(self._action_effective <= as_of)
+
     @property
     def symbols(self) -> list[str]:
         return sorted(self._bars["symbol"].unique().tolist())
@@ -280,17 +293,20 @@ class MarketData:
 
 
 class PointInTimeView:
-    """Everything knowable at instant `as_of`, and nothing more."""
+    """Everything knowable at instant `as_of`, and nothing more.
+
+    The view keeps no reference to the `MarketData` it came from. Requests that name an end date raise
+    LookAheadError when that date includes a session no visible bar covers yet. That rule uses visible bars and the
+    public calendar only, so it does not reveal whether a particular unpublished bar exists.
+    """
 
     def __init__(self, data: MarketData, as_of: pd.Timestamp):
-        self._data = data
         self.as_of = as_of
+        self.calendar = data.calendar
         self.as_of_date = data.calendar.local_date(as_of)
-        avail = data._bars["available_at"] <= as_of
-        self._bars = data._bars.loc[avail].reset_index(drop=True)
-        self._pending = data._bars.loc[~avail, ["symbol", "date"]]
-        known = (data._actions["available_at"] <= as_of).to_numpy() & (data._action_effective <= as_of)
-        self._actions = data._actions.loc[known].reset_index(drop=True)
+        self._bars = data._bars.loc[(data._bars["available_at"] <= as_of).to_numpy()].reset_index(drop=True)
+        self._actions = data._actions.loc[data._known_actions(as_of)].reset_index(drop=True)
+        self._last_session = self._bars["date"].max()  # NaT when nothing is visible
 
     def _check_request(self, symbols, start, end):
         start = None if start is None else to_session_date(start)
@@ -302,15 +318,12 @@ class PointInTimeView:
         if end > self.as_of_date:
             raise LookAheadError(f"requested data through {end.date()} at as_of {self.as_of} "
                                  f"(local date {self.as_of_date.date()})")
-        p = self._pending
-        hit = p["date"] <= end
-        if start is not None:
-            hit &= p["date"] >= start
-        if symbols is not None:
-            hit &= p["symbol"].isin(symbols)
-        if hit.any():
-            first = p.loc[hit].iloc[0]
-            raise LookAheadError(f"bar {first['symbol']} {first['date'].date()} is not available at {self.as_of}")
+        if pd.isna(self._last_session):
+            raise LookAheadError(f"no bar is available at {self.as_of}")
+        if end > self._last_session:
+            uncovered = self.calendar.sessions(self._last_session + pd.Timedelta(days=1), end)
+            if len(uncovered):
+                raise LookAheadError(f"session {uncovered[0].date()} is not available at {self.as_of}")
         return start, end
 
     @staticmethod
