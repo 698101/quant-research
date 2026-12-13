@@ -5,7 +5,7 @@ Do not merge into `main` without owner approval.
 
 **How to test:**
 - Windows: `py -m pytest -q`
-- Sandbox stack (pandas 2.3), from WSL Ubuntu as boss1000: `python3 -s -m pytest -q`, with pytest made available
+- Sandbox stack (pandas 2.3), from WSL Ubuntu: `python3 -s -m pytest -q`, with pytest made available
   through `PYTHONPATH`.
 
 | # | Task | Status | Commit | Tests |
@@ -23,6 +23,23 @@ Do not merge into `main` without owner approval.
 
 Design notes: `docs/DESIGN_1A.md`.
 
-**Status:** all five tasks are implemented. 144 tests pass on Windows (pandas 3.1.1, numpy 2.5.4) and on the WSL
-sandbox stack (pandas 2.3.3, numpy 2.3.5). Milestone 1A is **not yet independently validated**. The next step is the
-owner-launched Codex audit in `docs/CODEX_AUDIT_PROMPT_1A.md`. Milestone 1B has not started.
+**Status:** all five tasks are implemented at `131ed61`, where 144 tests pass on Windows (pandas 3.1.1, numpy 2.5.4)
+and on the WSL stack (pandas 2.3.3, numpy 2.3.5). The independent audit of that commit returned **NO-GO / NOT APPROVED**:
+1 critical, 9 high, 7 medium and 1 low finding (`AUDIT_1A_131ed61.md`). Milestone 1A is therefore **not validated** and
+Milestone 1B stays frozen.
+
+## Work in progress
+
+| Work | Files | Who | State |
+|---|---|---|---|
+| Remediation of audit findings F01 to F18 | all of `qr/`, `tests/unit/` | owner, with Claude Code | in progress and unpublished; corrections drafted, regression tests and the cross-platform run incomplete. No finding is closed |
+| Independent re-audit of the corrected commit | none | Codex, launched by the owner | waiting for the remediation |
+
+Until the remediation is published, the published code has all 18 defects.
+
+## Useful work that does not collide with it
+
+- Recompute the formulas in `DESIGN_1A.md` by hand and report discrepancies as issues.
+- Study the audit report and propose further counterexamples as small synthetic fixtures.
+- Set up the project on a clean macOS or Linux machine and report problems.
+- Review the Milestone 1B section of `QUANT_MILESTONE_1.md`. Comments only: implementation is frozen.
