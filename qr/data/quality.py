@@ -283,7 +283,8 @@ def _sequence_checks(f: _Findings, cfg: QualityConfig, sym: str, g: pd.DataFrame
         ka = np.ones(len(acts), dtype=bool) if until is None else a_av < until
         verdicts = _verdicts(cfg, idx[kb], dates[kb], av[kb], {c: v[kb] for c, v in cols.items()},
                              a_ex[ka], a_split[ka], a_val[ka], a_av[ka]) if kb.any() else {}
-        for key in [k for k in active if k not in verdicts or verdicts[k][0] > begin]:
+        for key in [k for k in active if k not in verdicts or verdicts[k][0] > begin
+                    or active[k][-1] != verdicts[k][-1]]:
             closed.append((*active.pop(key), begin))
         for key, (start, end, date, row, detail) in verdicts.items():
             start = max(start, begin)
@@ -455,7 +456,7 @@ def _missing_bar_checks(f: _Findings, cal: TradingCalendar, b: pd.DataFrame, m, 
             if at <= start and at != never:
                 continue
             day_seen = first_of.get(d, never)
-            detail = "" if at == never else f"bar published only at {_instant(at).isoformat()}"
+            detail = ""
             if day_seen == never and len(expecting(d)) >= 2:
                 unseen_days.add(d)
             if start == never:

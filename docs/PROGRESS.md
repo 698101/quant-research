@@ -23,26 +23,25 @@ Do not merge into `main` without owner approval.
 
 Design notes: `docs/DESIGN_1A.md`. Audit regressions: `tests/unit/test_audit_131ed61.py`.
 
-**Status (2026-12-13):** all five tasks are implemented. The independent audit of `131ed61` (published as `2a6e082`) returned
-**NO-GO** with 18 findings (`AUDIT_1A_131ed61.md`). All 18 have now been corrected and tested by the implementer, as described in
-`REMEDIATION_1A_131ed61.md`. The full suite passes on both stacks: 265 passed and 2 skipped on Windows (pandas 3.1.1, numpy
-2.5.4), 267 passed on WSL (pandas 2.3.3, numpy 2.3.5).
+## Round two checkpoint
 
-**Milestone 1A is still not approved.** The implementer cannot close audit findings. The next step is the owner-launched
-re-review in `CODEX_REREVIEW_PROMPT_1A.md`. Milestone 1B stays frozen until it is approved.
+Milestone 1A remains **NOT APPROVED**. Independent re-review of `2a99480` returned NO-GO. The owner assigned
+Codex implementation responsibility after that review. The report, scripts and evidence are preserved in `2ddb605`.
+Claude will independently review the corrected development branch. Milestone 1B remains frozen.
 
-## Work in progress
+| Work | Checkpoint |
+|---|---|
+| Decision and ledger clocks | Pending batches, reservations, confirmation timestamps, snapshots and two-cut replay implemented. |
+| Recovery and marks | Episode rights, claim default, legacy true-ups, visible terminal items and delayed marks implemented. |
+| Execution, identity, metrics, evidence | Liquidity bound, comparison exclusions, deterministic replays, downside scaling and evidence epochs implemented. |
+| Platform checks | WSL 286 passed. Windows 284 passed, 2 link skips. Paired 4,304-bar fixture and 125-session NAV passed. |
+| Outstanding | Finish mutation review, release notes, security review and publication. Independent review then required. |
 
-| Work | Files | Who | State |
-|---|---|---|---|
-| Independent re-review of the corrections | none | Codex, launched by the owner | next |
-| Response to the re-review | `qr/`, `tests/unit/` | owner, with Claude Code | waiting |
+## Founder decisions
 
-Please do not change `qr/` or `tests/unit/` until the re-review is done: it applies to one exact commit.
-
-## Open decisions (owner)
-See "Decisions for the owner" in `REMEDIATION_1A_131ed61.md`: reproducibility contract, default for unverified delisting
-proceeds, and a separate-process runner before agents may submit strategies.
+Use one canonical archive for strategy comparisons. Allow 1e-12 relative numeric differences across environments
+with explicit absolute tolerances near zero. Unverified recoveries default to non-spendable claims.
+Isolate arbitrary generated strategy code before autonomous execution.
 
 ## Useful work that does not collide with it
 

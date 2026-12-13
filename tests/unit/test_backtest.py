@@ -257,14 +257,14 @@ def test_delisting_settlement_policies():
     md = market({"A": [(100, 100), (100, 90), (85, 80)], "B": [(10, 10)] * 5})
     mem = members("A", "B", ends={"A": D(2)})
     tg = weights({0: {"A": 1.0}})
-    last = run(md, tg, mem)
+    last = run(md, tg, mem, delisting=DelistingPolicy(unverified="cash"))
     ev = last.events.iloc[0]
     assert (ev["kind"], ev["time"], ev["value"], ev["cash"]) == ("delisting", CAL.session_open(D(3)), 80.0, 8_000.0)
     assert ev["source"] == "assumed: last close" and any("assumed" in a for a in last.assumptions)
     assert value(last, 3) == 8_000.0 and last.positions["A"].iloc[3] == 0.0
     half = run(md, tg, mem, delisting=DelistingPolicy("recovery", 0.5))
     assert value(half, 3) == 4_000.0
-    bust = run(md, tg, mem, delisting=DelistingPolicy("recovery", 0.0))
+    bust = run(md, tg, mem, delisting=DelistingPolicy("recovery", 0.0, unverified="cash"))
     assert value(bust, 3) == 0.0 and bust.daily["realized_pnl"].iloc[-1] == -10_000.0
     verified = run(md, tg, mem, delistings=pd.DataFrame({"symbol": ["A"], "last_date": [D(2)],
                                                          "proceeds_per_share": [72.5]}))

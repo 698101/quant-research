@@ -191,7 +191,7 @@ def test_F04_late_dividend_belongs_to_the_ex_date_holder():
 def test_F04_dividend_announced_after_the_sample_is_reported_as_unsettled():
     r = run(bars([10, 11, 10]), buy_first, actions(("A", D[2], "dividend", 1, CAL.session_close(D[2]))))
     assert r.events.empty and final(r) == 91
-    assert r.unsettled[["kind", "expected_cash"]].values.tolist() == [["dividend not yet announced", 9]]
+    assert r.unsettled[["kind", "expected_cash"]].values.tolist() == [["dividend pending payment", 9]]
 
 
 def test_F04_hidden_split_does_not_change_the_decision_price():
@@ -252,9 +252,10 @@ def test_F05_suspicious_but_coherent_prices_stay_executable():
     assert r.trades["price"].tolist() == [30]
 
 
-def test_F05_fills_larger_than_the_reported_volume_are_disclosed():
+def test_F05_fills_are_clipped_to_reported_volume():
     r = run(bars([10, (10, 10, 4), 10]), buy_first)
-    assert any("exceed the session's reported volume" in x for x in r.assumptions)
+    assert r.trades.quantity.tolist() == [4]
+    assert r.orders.reason.tolist() == ["session volume"]
 
 
 # ------------------------------------------------------------------------------------------------ F06
@@ -292,7 +293,7 @@ def test_F06_settlement_beyond_the_sample_is_reported():
 def test_F06_proceeds_are_used_only_from_their_publication():
     b = pd.concat([bars([10, 10]), bars([10] * 5, "B")])
     late = verified(D[1], 2.0, CAL.session_close(D[2]))
-    estimate = replace(CASH, delisting=DelistingPolicy("recovery", .5))
+    estimate = replace(CASH, delisting=DelistingPolicy("recovery", .5, unverified="cash"))
     r = run(b, buy_first, m=M2, config=estimate, delistings=late)
     assert r.daily["value"].tolist() == [100, 100, 50, 20, 20]       # estimate, then true-up to the real proceeds
     assert r.events["kind"].tolist() == ["delisting", "delisting_true_up"]
@@ -313,7 +314,7 @@ def test_F06_true_up_never_creates_negative_cash():
         return {"B": 1} if c.date == D[2] else buy_first(c)
 
     with pytest.raises(BacktestError, match="already spent"):
-        run(b, spend, m=M2, delistings=verified(D[1], 0.0, CAL.session_close(D[3])))
+        run(b, spend, m=M2, config=replace(CASH, delisting=DelistingPolicy(unverified="cash")), delistings=verified(D[1], 0.0, CAL.session_close(D[3])))
 
 
 # ------------------------------------------------------------------------------------------------ F07, F08

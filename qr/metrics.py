@@ -135,7 +135,7 @@ def _rate(rate, r: np.ndarray, returns, periods_per_year: float, name: str) -> n
     return np.full(r.size, periodic_rate(float(rate), periods_per_year))
 
 
-def returns_from_values(values: pd.Series) -> tuple[pd.Series, int | None]:
+def returns_from_values(values: pd.Series, *, allow_recovery=False) -> tuple[pd.Series, int | None]:
     """Simple returns from a value series whose first element is the initial capital.
 
     Returns (returns, ruin_position). After a complete loss (value 0) the returns are undefined, so the series
@@ -158,7 +158,7 @@ def returns_from_values(values: pd.Series) -> tuple[pd.Series, int | None]:
     ruin = None
     if zero.size:
         ruin = int(zero[0])
-        if (v[ruin:] != 0).any():
+        if not allow_recovery and (v[ruin:] != 0).any():
             raise MetricsInputError("value recovers from zero: inconsistent portfolio accounting")
     end = v.size if ruin is None else ruin + 1
     with np.errstate(over="ignore"):
@@ -257,7 +257,12 @@ def sharpe_ratio(returns, risk_free=0.0, periods_per_year: float = 252.0, ddof: 
 
 def _downside(r, mar) -> float:
     shortfall = np.minimum(r - mar, 0.0)
-    return float(math.sqrt(np.mean(shortfall ** 2))) if r.size else math.nan
+    if not r.size:
+        return math.nan
+    scale = float(np.max(np.abs(shortfall)))
+    if not scale:
+        return 0.
+    return scale * math.sqrt(float(np.mean((shortfall / scale) ** 2)))
 
 
 def downside_deviation(returns, mar=0.0, periods_per_year: float = 252.0) -> float:
@@ -468,7 +473,7 @@ def _years(n: int, idx: pd.Index, cfg: MetricsConfig) -> tuple[float, str | None
 
 
 def compute_metrics(values: pd.Series, config: MetricsConfig | None = None, *, risk_free=None, mar=None,
-                    calendar: TradingCalendar | None = None) -> MetricsReport:
+                    calendar: TradingCalendar | None = None, allow_recovery=False) -> MetricsReport:
     """All return and risk metrics of a value series whose first element is the initial capital V_0.
 
     risk_free / mar: optional per-period Series aligned to the returns (values.index[1:]), overriding the
@@ -479,7 +484,7 @@ def compute_metrics(values: pd.Series, config: MetricsConfig | None = None, *, r
     cfg = config or MetricsConfig()
     if not isinstance(values, pd.Series):
         values = pd.Series(np.asarray(values, dtype="float64"))
-    rets, ruin = returns_from_values(values)
+    rets, ruin = returns_from_values(values, allow_recovery=allow_recovery)
     if calendar is not None:
         if not isinstance(values.index, pd.DatetimeIndex):
             raise MetricsInputError("a session calendar needs a DatetimeIndex")
@@ -500,7 +505,8 @@ def compute_metrics(values: pd.Series, config: MetricsConfig | None = None, *, r
 
     years, why = _years(n_total, values.index, cfg)
     if ruin is not None:
-        notes.append(f"complete capital loss at {values.index[ruin]!r}; return statistics use the {r.size} "
+        label = "recoverable zero valuation" if values.iloc[ruin:].max() > 0 else "complete capital loss"
+        notes.append(f"{label} at {values.index[ruin]!r}; return statistics use the {r.size} "
                      "periods up to and including the loss; drawdowns run to the last valuation")
     if isinstance(values.index, pd.DatetimeIndex) and n_total > 0:
         span = (values.index[-1] - values.index[0]) / pd.Timedelta(days=1)
@@ -538,7 +544,8 @@ def compute_metrics(values: pd.Series, config: MetricsConfig | None = None, *, r
         None if r.size else "no return observations")
     put("annualised_volatility", *_vol(r, ppy, cfg.ddof))
     put("sharpe", *_sharpe(r, rf, ppy, cfg.ddof, cfg.zero_tolerance))
-    put("downside_deviation", _downside(r, mr) * math.sqrt(ppy) if r.size else math.nan, "no return observations")
+    put("downside_deviation", _downside(r, mr) * math.sqrt(ppy) if r.size else math.nan,
+        None if r.size else "no return observations")
     put("sortino", *_sortino(r, mr, ppy, cfg.zero_tolerance))
     mdd = _max_dd(v)
     put("max_drawdown", mdd, "no return observations")
@@ -583,7 +590,7 @@ def backtest_metrics(result, config: MetricsConfig | None = None) -> MetricsRepo
     v0 = result.config.initial_cash
     if not math.isclose(float(d["value"].iloc[0]), v0, rel_tol=1e-12):
         raise MetricsInputError("first session value differs from the initial cash: not an engine result")
-    rep = compute_metrics(d["value"], cfg)
+    rep = compute_metrics(d["value"], cfg, allow_recovery=True)
     m, undefined, notes = dict(rep.metrics), dict(rep.undefined), list(rep.notes)
     k = rep.metrics["observations"]                      # periods up to a complete loss, if any
     vals = d["value"].to_numpy()
@@ -687,5 +694,9 @@ def _check_scenarios(results: dict) -> None:
             raise MetricsInputError("a scenario was run with a bare strategy instance, whose initial state is unverified; "
                                     "use run_cost_scenarios with strategy_factory")
         differs = [k for k in first.identity if res.identity[k] != first.identity[k]]
+        if res.execution_uncertain:
+            raise MetricsInputError("unresolved execution evidence: comparison refused")
+        if res.identity["targets"].startswith("factory:") and (res._batch is None or res._batch is not first._batch):
+            differs.append("experiment")
         if differs:
             raise MetricsInputError(f"scenarios are not comparable: they differ in {differs}, not only in costs")

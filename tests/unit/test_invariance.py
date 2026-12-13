@@ -111,6 +111,13 @@ def test_arbitrary_changes_to_future_records_do_not_change_the_past(seed):
     free = [d for d in base.daily.index[base.daily.index > cut + pd.Timedelta(days=1)]
             if not ((a["symbol"] == "C") & (a["ex_date"] == d)).any()][1]
     a = pd.concat([a, pd.DataFrame([("C", free, "split", 4.0, CAL.session_open(free))], columns=a.columns)])
+    if seed == 9:
+        # The late low mark is now used, making a subsequent dividend impossible.
+        with pytest.raises(BacktestError, match="impossible corporate action"):
+            simulate(seed, MarketData(b, a))
+        # Keep the entire perturbed market, with the post-cut dividend bounded.
+        post_cut = (a.kind == "dividend") & (a.ex_date > cut) & (a.available_at > t)
+        a.loc[post_cut, "value"] *= .01
     changed = simulate(seed, MarketData(b, a))
     assert_same_history(base, changed, cut)
     assert not same_result(base, changed)                             # the change was visible, only later
@@ -157,14 +164,26 @@ def test_every_fill_has_an_admissible_record_and_the_ledger_replays(seed):
     r, md = simulate(seed), case(seed)[0]
     b = md.full_history().set_index(["date", "symbol"])
     cfg = case(seed)[1]
+    # Under pending-cash locks two strict markets now have four fills.
+    # Exercise those same markets with flag-only heuristics as well.
+    if seed in (0, 4):
+        assert len(r.trades) == 4
+        _replay(r, b, cfg)
+        md, cfg, kw, policy = case(seed)
+        quality = assess(md.full_history(), md.all_actions(), kw["membership"]).apply(
+            QualityPolicy(overrides=FLAG_ALL, allow_static_universe=cfg.allow_static_universe))
+        r = run_backtest(md, noisy_strategy(seed), cfg, quality=quality, **kw)
+    assert len(r.trades) >= 5
+    _replay(r, b, cfg)
+
+
+def _replay(r, b, cfg):
     cash, shares, cost, realized, dividends, fees = cfg.initial_cash, {}, {}, 0., 0., 0.
     trades, events, marks = {}, {}, {}
     for table, rows, column in ((trades, r.trades, "execution_time"), (events, r.events, "time"), (marks, r.marks, "date")):
         for row in rows.itertuples():
             t = getattr(row, column)
             table.setdefault(t if column == "date" else CAL.local_date(t), []).append(row)
-    if seed in SEEDS:
-        assert len(r.trades) >= 5                                     # the committed cases are not vacuous
     for d in r.daily.index:
         for e in events.get(d, ()):
             s, q = e.symbol, shares.get(e.symbol, 0.)
@@ -182,7 +201,7 @@ def test_every_fill_has_an_admissible_record_and_the_ledger_replays(seed):
         for f in trades.get(d, ()):
             bar, s, q = b.loc[(d, f.symbol)], f.symbol, shares.get(f.symbol, 0.)
             assert 0 < bar["low"] <= min(bar["open"], bar["close"]) <= max(bar["open"], bar["close"]) <= bar["high"]
-            assert np.isfinite(bar["high"]) and bar["volume"] > 0
+            assert np.isfinite(bar["high"]) and bar["volume"] >= abs(f.quantity) > 0
             assert bar["available_at"] <= CAL.session_open(CAL.next_session(d))
             assert f.price == bar["open" if cfg.execution == "next_open" else "close"]
             assert f.decision_time < f.execution_time
