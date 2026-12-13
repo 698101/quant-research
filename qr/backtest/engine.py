@@ -45,7 +45,7 @@ import math
 import types
 import marshal
 from dataclasses import dataclass, field, replace
-from typing import Callable, Mapping
+from typing import Callable, Mapping, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -81,12 +81,17 @@ class DelistingPolicy:
     presumptions are always reported as assumptions. infer_from_membership=False requires explicit evidence; the
     position then stays at its last mark until it trades.
 
+    Attribution. The membership end, the last trading date, the announcement and the settlement are different dates.
+    A right belongs to a listing episode: the sessions from one membership interval start up to the next. A verified
+    row is matched through the episode that contains its `last_date`, whatever the other dates are.
+
     Proceeds per share without verified proceeds:
       method="last_close":  the last coherent raw close (the frozen milestone assumption)
       method="recovery":    recovery_fraction x that close (0.0 = bankruptcy, total loss)
     unverified="cash" explicitly opts into the legacy spendable estimate convention.
     The default unverified="claim" keeps it as a non-spendable, non-tradable claim marked at the estimate until verified proceeds
-    are known. Verified proceeds that become known after an estimate was booked as cash are applied as a true-up.
+    are known. The estimate of a claim follows the latest coherent close of its episode, from that close's publication.
+    Cash estimates are not revised by later closes. Verified proceeds that become known after an estimate was booked as cash are applied as a true-up.
     """
     method: str = "last_close"
     recovery_fraction: float = 1.0
@@ -207,6 +212,21 @@ class BacktestResult:
 
 
 # =========================================================================== engine
+
+class _Right(NamedTuple):
+    """Recovery entitlement of one terminal lot, held under (symbol index, listing episode).
+
+    Shares, estimate and basis stay in the share basis of the session that recognised the right. `last` is the assumed
+    last listed session at recognition (the membership end, or the date of the explicit row). It is information only:
+    the verified last trading date may differ, so it never identifies the entitlement.
+    """
+    shares: float
+    estimate: float      # per share
+    basis: float         # average cost per share
+    row: int             # session whose close underlies the estimate
+    last: int
+    at: int              # session that recognised the right
+
 
 def _floor_lot(x: float, lot: float) -> float:
     if x <= 0:
@@ -416,7 +436,8 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
     mark_row = np.full(S, -1)                # session whose close is the current mark
     settled = np.zeros(S, dtype=bool)
     # Each terminal lot leaves the live book. Its basis and entitlement are frozen.
-    rights = {}
+    rights: dict = {}                        # (symbol index, listing episode) -> _Right
+    attributed = set()                       # verified rows applied to a lot or a right
     snapshots = []
     uncertain = False
     late_splits = []
@@ -428,6 +449,11 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
         for row in membership.itertuples():
             first = sessions.searchsorted(row.start_date)
             starts[first:, col[row.symbol]] = first
+    # Listing episode of a verified row: the one containing its last trading date. Rows before the first membership
+    # cannot concern a holding.
+    episodes = [(s, starts[last, s]) for s, last in explicit if membership is None or starts[last, s] >= 0]
+    if len(set(episodes)) != len(episodes):
+        raise BacktestError("duplicate recovery episode: several verified rows for one listing")
     receivables: list[dict] = []             # dividends entitled on the ex-date but not yet announced
     realized = dividends = costs = 0.0
     prev_value = cfg.initial_cash
@@ -444,7 +470,7 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
     def check_identity(i, value, holdings):
         unreal = float(np.sum(shares * (np.where(shares > 0, last_mark, 0.0) - avg_cost)))
         if not cash_mode:
-            unreal += sum(q * (px - basis) for q, px, basis, _ in rights.values())
+            unreal += sum(x.shares * (x.estimate - x.basis) for x in rights.values())
         lhs = value - cfg.initial_cash
         rhs = realized + unreal + dividends - costs
         tol = cfg.accounting_tolerance * max(1.0, abs(value), cfg.initial_cash)
@@ -472,9 +498,21 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
                        "shares_before": held, "shares_after": held, "cash": held * per_share,
                        "last_session": sessions[ex_i]})
 
+    def episode_start(first):
+        return pd.NaT if first < 0 else sessions[first]
+
+    def rebase(s, at, j, cutoff):
+        """Factor that turns a per-share amount of session j into the share basis of session `at`. As for a live
+        lot, the run is refused once a split that was still hidden at the cutoff becomes known."""
+        span = slice(min(at, j) + 1, max(at, j) + 1)
+        ratios, published = market.split[span, s], market.split_avail[span, s]
+        late_splits.extend(published[(ratios != 1) & (published > cutoff)])
+        factor = float(np.prod(ratios[published <= cutoff]))
+        return factor if j > at else 1 / factor
+
     def settle(i, s, proceeds, last_i, inferred=False):
         nonlocal cash, realized
-        key = (s, last_i)
+        key = (s, starts[last_i, s])
         prior = rights.get(key)
         if prior is not None and proceeds is None:
             return
@@ -484,14 +522,16 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
                 return
             shares[s] = avg_cost[s] = 0.
         else:
-            q, estimate, basis, source_row = rights.pop(key)
+            q, estimate, basis, source_row, _, at = rights.pop(key)
+            if last_i > at:  # trading resumed after the presumption: express the payment in the right's share basis
+                proceeds *= rebase(s, at, last_i, opens_ns[i])
         source = "verified proceeds"
         kind = "delisting"
         if proceeds is None:
             source = cfg.delisting.label
             assumptions.add(f"delisting proceeds {source}")
             proceeds = cfg.delisting.proceeds(last_mark[s])
-            rights[key] = (q, proceeds, basis, source_row)
+            rights[key] = _Right(q, proceeds, basis, source_row, last_i, i)
             if not cash_mode:
                 kind = "delisting_claim"
         amount = q * proceeds
@@ -511,7 +551,7 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
         cash += amount
         events.append(dict(time=opens[i], symbol=symbols[s], kind=kind, value=proceeds,
                            shares_before=before, shares_after=0., cash=amount, source=source,
-                           last_session=sessions[last_i],
+                           last_session=sessions[last_i], episode=episode_start(key[1]),
                            confirmed_at=market.deadline[i] if inferred else opens_ns[i]))
 
     def refresh(i, cutoff):
@@ -524,6 +564,18 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
                     last_mark[s] = market.close[j, s] / np.prod(ratios[known])
                     mark_row[s] = j
                     break
+        # An outstanding claim is marked by the same rule, with closes of its own listing episode only. This changes
+        # neither cash nor any verified payment. An estimate already booked as cash is not revised.
+        for key, x in list(rights.items()):
+            s, rows = key[0], slice(x.row + 1, i + 1)
+            newer = np.flatnonzero(market.coherent[rows, s] & (market.avail[rows, s] <= cutoff)
+                                   & (starts[rows, s] == key[1]))
+            if len(newer) and cash_mode:
+                assumptions.add("recovery estimates booked as cash ignore closes published after the booking")
+            elif len(newer):
+                j = x.row + 1 + int(newer[-1])
+                rights[key] = x._replace(row=j, estimate=cfg.delisting.proceeds(
+                    market.close[j, s] * rebase(s, x.at, j, cutoff)))
 
     for i in range(D):
         day_notional = 0.
@@ -563,11 +615,12 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
         for (s, last), x in sorted(explicit.items()):
             if x["due"] != i:
                 continue
-            old = starts[i, s] > last
-            if not old:
+            current = starts[i, s] == starts[last, s]
+            if current:
                 drop_orders(s, "delisted", opens[i])
                 settled[s] = True
-            if not old or (s, last) in rights:
+            if current or (s, starts[last, s]) in rights:
+                attributed.add((s, last))
                 settle(i, s, x["proceeds"], last)
 
         # Take a pre-confirmation copy BEFORE inspecting today's execution record.
@@ -597,13 +650,14 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
         # A missing record is established only by the deadline. Its cash cannot fund this batch.
         confirmed_cash = prior_cash if unresolved else cash
         visible = prior_shares if unresolved else shares.copy()
-        for s in np.flatnonzero(candidates & ~market.published[i]):
-            settle(i, s, None, ended[i, s], inferred=True)
-            assumptions.add("delisting presumed: membership ended and the symbol stopped trading")
         valid_close = market.markable[i]
         last_mark = np.where(valid_close, market.close[i], last_mark)
         mark_row = np.where(valid_close, i, mark_row)
         refresh(i, market.deadline[i])
+        # Presume after marking, so that the estimate uses every close published by the deadline.
+        for s in np.flatnonzero(candidates & ~market.published[i]):
+            settle(i, s, None, ended[i, s], inferred=True)
+            assumptions.add("delisting presumed: membership ended and the symbol stopped trading")
         held = shares > 0
         if (held & ~np.isfinite(last_mark)).any():
             raise AccountingError("a held position has no valuation price")
@@ -611,10 +665,10 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
         holdings = float(np.sum(np.where(held, shares * last_mark, 0.0)))
         claim_value = 0.
         if not cash_mode:
-            for (s, last), (q, estimate, basis, j) in sorted(rights.items()):
-                claim_value += q * estimate
-                mark_rows.append((sessions[i], symbols[s], q, basis, estimate, sessions[j],
-                                  market.avail[j, s], "claim", sessions[last]))
+            for (s, first), x in sorted(rights.items()):
+                claim_value += x.shares * x.estimate
+                mark_rows.append((sessions[i], symbols[s], x.shares, x.basis, x.estimate, sessions[x.row],
+                                  market.avail[x.row, s], "claim", sessions[x.last], episode_start(first)))
         holdings += claim_value
         value = cash + holdings
         unreal = check_identity(i, value, holdings)
@@ -630,7 +684,7 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
         for s in np.flatnonzero(held):
             j = mark_row[s]
             mark_rows.append((sessions[i], symbols[s], shares[s], avg_cost[s], last_mark[s], sessions[j],
-                              market.avail[j, s], "stale" if stale[s] else "close", pd.NaT))
+                              market.avail[j, s], "stale" if stale[s] else "close", pd.NaT, episode_start(starts[i, s])))
         if stale.any():
             assumptions.add("held positions valued at their last available close on days without a valid close")
         pos_rows.append(shares.copy())
@@ -650,7 +704,8 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
         elig = set(quality.eligible_symbols(t_dec)) - set(np.asarray(symbols)[settled])
         positions = {symbols[s]: float(visible[s]) for s in np.flatnonzero(visible)}
         prices = {symbols[s]: float(dec_px[s]) for s in np.flatnonzero(np.isfinite(dec_px))}
-        claims = tuple((symbols[s], sessions[last], q, px) for (s, last), (q, px, _, _) in sorted(prior_rights.items()))
+        claims = tuple((symbols[s], sessions[x.last], x.shares, x.estimate)
+                       for (s, _), x in sorted(prior_rights.items()))
         locked = tuple(symbols[s] for s in np.flatnonzero(blocked))
         eligible = tuple(sorted(elig))
         raw = None
@@ -691,9 +746,12 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
         same_listing = starts[last + 1:, s] <= last
         if (same_listing & (market.avail[last + 1:, s] <= horizon)).any():
             raise BacktestError("published bars after delisting require a distinct listing episode")
-        if starts[-1, s] > last and not infer and pos_rows[last][s] > 0:
-            if explicit[s, last]["due"] >= starts[-1, s]:
-                raise BacktestError("ambiguous re-entry with an unresolved live lot; enable membership inference")
+        # A verified row for a lot that was held must reach it. Otherwise the lot went live into a new episode.
+        if (pos_rows[last][s] > 0 and (s, last) not in attributed and (s, starts[last, s]) not in rights
+                and starts[-1, s] != starts[last, s]):
+            raise BacktestError(f"{symbols[s]}: ambiguous re-entry with an unresolved live lot; the verified recovery of "
+                                f"{sessions[last].date()} cannot be attributed. Separate the episodes in the membership "
+                                "and enable membership inference")
 
     daily_df = pd.DataFrame(daily).set_index("date")
     prev = np.concatenate([[cfg.initial_cash], daily_df["value"].to_numpy()[:-1]])
@@ -706,14 +764,17 @@ def run_backtest(data: MarketData, targets, config: BacktestConfig | None = None
                   "marked_value": 0., "expected_cash": x["shares"] * x["per_share"],
                   "last_session": sessions[x["ex"]]} for x in receivables
                  if market.dividend_avail[x["ex"], x["s"]] <= horizon]
-    for (s, last), (q, px, _, _) in sorted(rights.items()):
-        x = explicit.get((s, last))
+    for (s, first), r in sorted(rights.items()):
+        # a verified row of the same episode that is known but settles only after the sample
+        last, x = next(((last, x) for (k, last), x in explicit.items() if k == s and starts[last, s] == first),
+                       (None, None))
         expected = np.nan
         if x and x["proceeds"] is not None:
-            expected = q * (x["proceeds"] - (px if cash_mode else 0.))
-        unsettled.append(dict(symbol=symbols[s], kind="cash estimate" if cash_mode else "claim",
-                              shares=q, marked_value=0. if cash_mode else q * px, expected_cash=expected,
-                              last_session=sessions[last]))
+            paid = x["proceeds"] * (rebase(s, r.at, last, horizon) if last > r.at else 1.)
+            expected = r.shares * (paid - (r.estimate if cash_mode else 0.))
+        unsettled.append(dict(symbol=symbols[s], kind="cash estimate" if cash_mode else "claim", shares=r.shares,
+                              marked_value=0. if cash_mode else r.shares * r.estimate, expected_cash=expected,
+                              last_session=sessions[r.last], episode=episode_start(first)))
     for s in np.flatnonzero(shares > 0):
         x = next((x for (k, last), x in explicit.items() if k == s and last >= starts[-1, s]
                   and x["due"] >= D), None)
@@ -752,9 +813,12 @@ ORDER_COLUMNS = ("decision_time", "execution_time", "symbol", "target", "request
 TRADE_COLUMNS = ("decision_time", "execution_time", "symbol", "quantity", "price", "notional", "commission",
                  "spread_cost", "slippage_cost", "total_cost", "confirmed_at")
 EVENT_COLUMNS = ("time", "symbol", "kind", "value", "shares_before", "shares_after", "cash", "source",
-                 "last_session", "confirmed_at")  # last_session: the last listed session, or a dividend's ex-date
-MARK_COLUMNS = ("date", "symbol", "shares", "average_cost", "mark", "mark_session", "mark_available_at", "status", "last_session")
-UNSETTLED_COLUMNS = ("symbol", "kind", "shares", "marked_value", "expected_cash", "last_session")
+                 "last_session", "confirmed_at", "episode")
+# last_session: a dividend's ex-date, the verified last trading date, or (for a presumption) the assumed last listed
+# session. episode: first session of the listing episode. Pair a claim with its payment by (symbol, episode).
+MARK_COLUMNS = ("date", "symbol", "shares", "average_cost", "mark", "mark_session", "mark_available_at", "status", "last_session",
+                "episode")
+UNSETTLED_COLUMNS = ("symbol", "kind", "shares", "marked_value", "expected_cash", "last_session", "episode")
 
 
 def _frame(rows, columns) -> pd.DataFrame:
@@ -764,7 +828,7 @@ def _frame(rows, columns) -> pd.DataFrame:
         df["confirmed_at"] = pd.to_datetime(stamps, utc=True).astype("datetime64[ns, UTC]")
     for c in df.columns.intersection(["decision_time", "execution_time", "time", "mark_available_at"]):
         df[c] = pd.to_datetime(df[c], utc=True).astype("datetime64[ns, UTC]")  # also when empty or all missing
-    for c in df.columns.intersection(["last_session", "mark_session"]):
+    for c in df.columns.intersection(["last_session", "mark_session", "episode"]):
         df[c] = pd.to_datetime(df[c]).astype("datetime64[ns]")
     return df
 

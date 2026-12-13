@@ -63,7 +63,7 @@ def run(case):
     filename, old, new, suite, selector = case
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        for src in ('qr', 'tests', 'docs/audit/2a99480'):
+        for src in ('qr', 'tests', 'docs/audit/2a99480', 'docs/audit/16e67ff'):
             shutil.copytree(src, root / src, ignore=shutil.ignore_patterns('__pycache__'))
         path = root / filename
         text = path.read_text(encoding='utf8')

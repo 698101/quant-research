@@ -4,9 +4,9 @@ Research-only quantitative pipeline in Python: point-in-time market data, data-q
 with realistic costs, and performance metrics. It is the foundation of a planned AI-driven systematic research
 platform ("AI hedge fund").
 
-> **Milestone 1A remains NOT APPROVED.** The independent re-review of `2a99480` returned NO-GO.
-> Round two awaits independent validation by Claude. Milestone 1B and strategy rankings remain frozen.
-> [Re-review](docs/REAUDIT_1A_2a99480.md) · [Round two corrections](docs/REMEDIATION_1A_2a99480.md)
+> **Milestone 1A remains NOT APPROVED.** The independent review of `16e67ff` returned NO-GO with one blocker.
+> Its correction awaits a targeted independent review by Codex. Milestone 1B and strategy rankings remain frozen.
+> [Latest review](docs/REAUDIT_1A_16e67ff.md) · [Corrections and limitations](docs/REMEDIATION_1A_16e67ff.md)
 
 ## Vision
 
@@ -63,7 +63,9 @@ docs/
   audit/131ed61/               audit evidence: scripts, outputs, synthetic snapshots
   REMEDIATION_1A_131ed61.md    correction, evidence and limits for each finding
   CODEX_AUDIT_PROMPT_1A.md     the prompt given to the auditor
-  CODEX_REREVIEW_PROMPT_1A.md  the prompt for the pending re-review
+  REAUDIT_1A_*.md              later independent reviews, named after the reviewed commit (do not edit)
+  REMEDIATION_1A_*.md          the corrections made after each review
+  CODEX_REVIEW_PROMPT_1A_R3.md the prompt for the pending targeted review
   HISTORY_MAP.md               original to published commit hashes
   ROADMAP.md                   stages and architectural constraints
 ```
@@ -83,7 +85,7 @@ python -m pytest -q
 ```
 
 No API key, account, paid service or market data is needed. The code is tested with Python 3.13, pandas
-3.1, numpy 2.5 on Windows and Python 3.14, pandas 2.3, numpy 2.3 on Ubuntu (WSL). The current 286 tests run on both
+3.1, numpy 2.5 on Windows and Python 3.14, pandas 2.3, numpy 2.3 on Ubuntu (WSL). The current 441 tests run on both
 (two are skipped on Windows without permission to create links). Code must keep working on pandas 2.3 and 3.x. Passing
 tests did not prevent the audit findings below.
 
@@ -94,7 +96,8 @@ redistribution.
 
 Full report: [docs/AUDIT_1A_131ed61.md](docs/AUDIT_1A_131ed61.md). It cites original commit hashes; [docs/HISTORY_MAP.md](docs/HISTORY_MAP.md)
 maps them to the published ones. "Criterion" refers to
-[docs/QUANT_MILESTONE_1.md](docs/QUANT_MILESTONE_1.md). Eleven original findings were closed and seven were partially resolved at the last independent review.
+[docs/QUANT_MILESTONE_1.md](docs/QUANT_MILESTONE_1.md). The last independent review closed 17 and left F06
+partially resolved (blocker N1). Its correction is not independently confirmed yet.
 
 | ID | Severity | Criterion | Finding |
 |---|---|---|---|
@@ -123,7 +126,8 @@ done; see [docs/PROGRESS.md](docs/PROGRESS.md) for useful work in the meantime.
 ## How Claude and Codex are used
 
 - **Codex** independently reviewed the first two revisions and implemented the second remediation round.
-- **Claude** is the designated independent reviewer for round two.
+- **Claude** implemented the first revisions, independently reviewed round two, and implemented the third round.
+  **Codex** reviews that round.
 - The **owner** approves scope, merges and every step to the next milestone. No AI agent approves its own work.
 - You need neither tool to contribute. If you use one, say so in the pull request; the same review rules apply.
 

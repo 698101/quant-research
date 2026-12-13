@@ -23,11 +23,26 @@ Do not merge into `main` without owner approval.
 
 Design notes: `docs/DESIGN_1A.md`. Audit regressions: `tests/unit/test_audit_131ed61.py`.
 
-## Round two checkpoint
+## Round three checkpoint (current)
 
-Milestone 1A remains **NOT APPROVED**. Independent re-review of `2a99480` returned NO-GO. The owner assigned
+Milestone 1A remains **NOT APPROVED**. Claude's independent review of `16e67ff` returned NO-GO with one blocker
+([report](REAUDIT_1A_16e67ff.md), preserved in `6334cf0`). The owner then assigned the correction to Claude.
+
+| Work | State |
+|---|---|
+| N1, verified recovery matched by listing episode | Corrected, awaiting independent review |
+| N2, late closes of outstanding claims | Corrected, awaiting independent review |
+| N3 and N4 | Deferred by the owner. See the [limitations register](REMEDIATION_1A_16e67ff.md#limitations-register) |
+| Tests | WSL 441 passed. Windows 439 passed, 2 link skips. Mutations 56 of 56 ([output](round3_mutations.txt)) |
+| Next | Targeted review by Codex, launched by the owner: [prompt](CODEX_REVIEW_PROMPT_1A_R3.md) |
+
+Please do not change `qr/` or `tests/unit/` until that review is done. A8 belongs to Milestone 1B, which stays frozen.
+
+## Round two checkpoint (superseded)
+
+Independent re-review of `2a99480` returned NO-GO. The owner assigned
 Codex implementation responsibility after that review. The report, scripts and evidence are preserved in `2ddb605`.
-Claude will independently review the corrected development branch. Milestone 1B remains frozen.
+Claude then reviewed the result, `16e67ff`. Milestone 1B remains frozen.
 
 | Work | Checkpoint |
 |---|---|
@@ -36,12 +51,13 @@ Claude will independently review the corrected development branch. Milestone 1B 
 | Execution, identity, metrics, evidence | Liquidity bound, comparison exclusions, deterministic replays, downside scaling and evidence epochs implemented. |
 | Platform checks | WSL 286 passed. Windows 284 passed, 2 link skips. Paired 4,304-bar fixture and 125-session NAV passed. |
 | Mutation checks | 40/40 detected on WSL. See [evidence](round2_mutations.txt). |
-| Outstanding | Claude independent assessment of the published development revision. [Review brief](CLAUDE_REREVIEW_1A.md) and [matrix](REMEDIATION_1A_2a99480.md). |
+| Review | Completed by Claude: NO-GO. [Review brief](CLAUDE_REREVIEW_1A.md) and [matrix](REMEDIATION_1A_2a99480.md). |
 
 ## Founder decisions
 
 Use one canonical archive for strategy comparisons. Allow 1e-12 relative numeric differences across environments
 with explicit absolute tolerances near zero. Unverified recoveries default to non-spendable claims.
+The conservative reservation of cash for pending buys is accepted as a modelling limitation.
 Isolate arbitrary generated strategy code before autonomous execution.
 
 ## Useful work that does not collide with it

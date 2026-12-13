@@ -31,19 +31,24 @@ Pending symbols cannot be targeted again until resolved. Blocked target requests
 An unconfirmed sale contributes no cash. The ex-post decision to presume delisting also waits for the evidence
 deadline. Even a legacy estimate cannot fund trades in the session that established the presumption.
 
-Use stable instrument keys in the symbol column. Each terminal lot is identified by instrument and inclusive last
-session. An interval start after that date establishes a distinct listing for verified proceeds. A presumption
-detaches the entire live lot into a right with fixed shares, estimate, original basis and mark source. A new
-listing may trade while several earlier claims remain. Resumed data alone cannot reverse an estimate.
+Use stable instrument keys in the symbol column. Each terminal lot is identified by instrument and **listing episode**:
+the sessions from one membership start up to the next. Membership end, last trading date, presumption, announcement and
+settlement are separate dates, and none of them identifies the lot. A verified row belongs to the episode that contains
+its last trading date. A presumption detaches the entire live lot into a right with fixed shares, estimate, original
+basis and mark source. A new listing may trade while several earlier claims remain. Resumed data alone cannot reverse a
+presumption. A verified row for a held lot that can reach neither the lot nor its right stops the run.
 For an index exit followed by continuous trading the live position follows the ordinary eligibility policy.
-Supply separate instrument keys for unrelated securities sharing a ticker. Use one verified row per estate.
+Supply separate instrument keys for unrelated securities sharing a ticker. Use one verified row per episode.
 Duplicate settlement rows and contradictory same-listing coverage fail closed. Explicit-only mode requires
 resolution before carrying an ambiguous live lot through re-entry.
 
 Claim valuation adds q × estimate to holdings and q × (estimate − basis) to unrealised P&L. On verification,
 remove the claim, credit q × proceeds and realise q × (proceeds − basis). Legacy cash mode books the estimate
 at presumption and subsequently adds q × (proceeds − estimate) to cash and realised P&L. Claims never receive
-new listing actions. Use status and last_session to separate claim marks from live marks for the same symbol.
+new listing actions. A claim's estimate follows the newest coherent close of its own episode from the first ledger cutoff
+after publication, in the share basis of the claim. This never changes cash. Booked cash estimates are not revised, and
+the run says so. Payments after resumed trading are converted through the splits since the presumption. Use `status` and
+`episode` to separate claim marks from live marks for the same symbol, and to pair a claim with its payment.
 
 ## Information boundaries
 1. **Decisions.** Everything used at `decision_time` was published by then: bars, actions, quality findings, proceeds.
@@ -430,6 +435,7 @@ effective dates. Delistings without `available_at` are assumed known at the sett
     multiplier rises, but this is not guaranteed: whole-lot rounding and different fills can reverse small gaps.
 
 ## Known limitations
+- The current register, with the owner's decisions, is in `REMEDIATION_1A_16e67ff.md`.
 - Daily bars only. The calendar is basic.
 - Corporate actions are limited to cash dividends and splits. There are no spin-offs, mergers, rights issues or
   special distributions.
