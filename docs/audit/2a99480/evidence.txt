@@ -1,0 +1,107 @@
+Independent re-review evidence
+Pinned commit 2a99480dea42e857b0efbb1982f43d4cb1644736
+Branch dev/milestone-1a
+
+Suite
+WSL: 267 passed in 145.12s
+Windows: 265 passed, 2 skipped, 3 warnings in 195.63s
+Windows skips were symlink-dependent tests. Local archives used on each stack.
+
+Paired regeneration from the original synthetic fixture
+4,304 bars. Session dates, symbols, timestamps and volumes exactly equal.
+Max relative OHLC difference: 1.5262564841490355e-14
+Max relative action difference: 1.2280151182707677e-14
+np.allclose passed with rtol=1e-12, atol=1e-14.
+WSL fingerprint: 73d821fbe36a5af2750298ceafdad88aeb2d71d0ed079d2642e7dca7d2f27f32
+Windows fingerprint: abb0b970018e3632b8d07f66c683d3f18a5124911435be0fb26df51e2e488ef2
+WSL cache key: 238ae28da16d64fa8924e042249a799fbbcf0c449424c5b6a6dbbeb28dd5bd4d
+Windows cache key: ad6c487418efb26f88641e134762c8ce447e29d6096adacd3d0657d7252fa1fd
+
+Independent fixture stdout (identical on WSL and native Windows; link case runs on WSL)
+R01 next_open callback cash 0/100, next B trade 10/0, terminal NAV 200/100, replay returns 1
+R01 next_close callback cash 0/100, next B trade 10/0, terminal NAV 200/100, replay returns 1
+R01 presumed settlement: same decision-time records, callback cash 100/0
+R02 terminal NAV 100 in both; undisclosed-at-cutoff dividend $20 and proceeds $30 appear in artifacts
+R02 fail-closed: A: the split with ex-date 2024-01-10 was announced only after the open, while a position or order depends on it; the share count cannot be known point-in-time
+R02 preflight: A has bars after its delisting date 2024-01-09
+R03 cash terminal NAV 120 latest recovery pays 20 on 5 shares
+R03 both recoveries: A has bars after its delisting date 2024-01-09
+R03 claim terminal NAV 140 latest recovery pays 40 on 10 shares
+R03 both recoveries: A has bars after its delisting date 2024-01-09
+R03 cash overwrite: two $100 estimates, only latest true-up of -$80
+R03 single episode with eventual $80 downward true-up is absent from unsettled
+R04 next_open only A low changes: terminal NAV 200/100, B buy 10/0
+R04 next_close only A low changes: terminal NAV 200/100, B buy 10/0
+R04 filled 10 shares on reported daily volume 1, flagged
+R05 mixed independent results and alternating factory both report 150 pp cost drag at zero costs
+R06 cash ledger ties; metrics rejects recoverable zero: value recovers from zero: inconsistent portfolio accounting
+R06 claim ledger ties; metrics rejects recoverable zero: value recovers from zero: inconsistent portfolio accounting
+R06 extreme downside expected 7.071067811865476e+159 and Sortino -0.7071067811865475 actual inf and -0.0; report reason no return observations
+R07 active detail log return 0.4054651081081644 > threshold 0.15 after delayed prior close; correct log return 0.22314355131420976
+F03 changed test is correct: visible raw decline 50%, explained economic move 0% on publication
+R08 timely available late close is $20, marked NAV $100 vs observable $200; valid $12 dividend: A: dividend 12.0 with ex-date 2024-01-12 is not below the last price 10.0; impossible corporate action
+Control: future OHLCV changes/removal/delay, membership end, action and proceeds preserve earlier ledger
+F12/F13/F18 cold/warm truth, exact bytes on repeat, truth checksums and boundary events
+
+Original evidence wrapper stdout (identical on WSL and native Windows)
+F01_callback_future                  stops at audit_cases.py:60, AttributeError: 'PointInTimeView' object has no attribute '_data'
+F02_quality_stale                    stops at audit_cases.py:105, AssertionError: assertion no longer true
+F03_quality_late_action_and_gap      stops at audit_cases.py:126, AssertionError: assertion no longer true
+F04_late_action_cash                 stops at audit_cases.py:158, AssertionError: assertion no longer true
+F05_execution_invalid                stops at audit_cases.py:178, AssertionError: assertion no longer true
+F06_delist_inference                 stops at audit_cases.py:200, AssertionError: assertion no longer true
+F07_delayed_decision                 stops at audit_cases.py:60, BacktestError: a decision must precede the next session open, otherwise execution could be at or before it and events at that
+F08_cost_scenario_state              stops at audit_cases.py:238, BacktestError: a strategy instance cannot be shared between cost scenarios; pass strategy_factory=, a callable that takes the
+F09_drawdown_and_ruin                stops at audit_cases.py:249, AssertionError: assertion no longer true
+F10_metrics_nonfinite                stops at audit_cases.py:261, MetricsInputError: a period return is outside the floating-point range
+F11_csv_strictness                   stops at audit_cases.py:277, SchemaError: bars line 2: open='10\n' is not a number
+F12_cache_truth_and_redirect         stops at audit_cases.py:296, AssertionError: assertion no longer true
+F13_synthetic_boundary               stops at audit_cases.py:322, AssertionError: assertion no longer true
+F14_ledger_marks                     assertions hold
+F15_quality_calendar                 stops at audit_cases.py:60, BacktestError: the quality decision was computed with a different exchange calendar
+F16_quality_genuine_reversal         stops at audit_cases.py:362, AssertionError: assertion no longer true
+F17_adjustment_across_split_gap      stops at audit_cases.py:33, AssertionError: (np.float64(45.0), 47.5)
+checks_market                        assertions hold
+checks_execution_and_replay          assertions hold
+checks_quality                       assertions hold
+checks_metrics                       stops at audit_cases.py:523, BacktestError: a strategy instance cannot be shared between cost scenarios; pass strategy_factory=, a callable that takes the
+checks_synthetic                     assertions hold
+checks_metrics, strategy_factory     assertions hold
+
+Shipped mutations (WSL; restarted at first unrecorded case after server interruption)
+caught   auditor: PIT bar boundary | 3 failed, e.g. ['test_availability_boundary_is_inclusive']
+caught   auditor: cache byte verification | 2 failed, e.g. ['test_cache_detects_tampering[csv]']
+caught   auditor: spike excluded before confirmation | 7 failed, e.g. ['test_findings_at_t_depend_only_on_records_published_by_t[0-False]']
+caught   auditor: participation uses execution volume | 1 failed, e.g. ['test_volume_cap_uses_decision_bar_volume_only']
+caught   auditor: Sortino drops non-shortfalls | 4 failed, e.g. ['test_constant_positive_returns']
+caught   F01 view keeps the dataset | 1 failed, e.g. ['test_F01_context_holds_no_reference_to_unpublished_records']
+caught   F04 late dividend spendable at once | 3 failed, e.g. ['test_F04_late_dividend_is_entitled_on_the_ex_date_but_spendable_after_its_announcement']
+caught   F04 hidden split in decision price | 1 failed, e.g. ['test_F04_hidden_split_does_not_change_the_decision_price']
+caught   F04 late split accepted | 2 failed, e.g. ['test_F04_hidden_split_of_a_position_or_order_is_refused[decide0]']
+caught   F05 coherence not required | 10 failed, e.g. ['test_F05_inadmissible_records_never_fill_whatever_the_policy_says[change0-inadmissible execution record: incoherent prices-next_open]']
+caught   F05 zero volume fills | 2 failed, e.g. ['test_F05_inadmissible_records_never_fill_whatever_the_policy_says[change5-no trading: zero volume-next_open]']
+caught   F05/F06 evidence deadline dropped | 2 failed, e.g. ['test_F05_inadmissible_records_never_fill_whatever_the_policy_says[change8-no execution price-next_open]']
+caught   F06 proceeds used before publication | 2 failed, e.g. ['test_F06_proceeds_are_used_only_from_their_publication']
+caught   F06 any future bar blocks settlement | 1 failed, e.g. ['test_F06_later_bars_do_not_change_an_earlier_settlement']
+caught   F07 lag check dropped | 2 failed, e.g. ['test_F07_decisions_must_precede_the_next_open[next_open]']
+caught   F08 repeat check dropped | 1 failed, e.g. ['test_F08_shared_state_is_refused_or_detected']
+caught   F08 identity not compared | 1 failed, e.g. ['test_F08_report_compares_only_matching_runs']
+caught   F09 first peak kept | 1 failed, e.g. ['test_F09_drawdown_starts_at_the_last_peak_and_runs_to_the_last_valuation']
+caught   F10 unscaled moments | 1 failed, e.g. ['test_F10_extreme_values_give_finite_metrics_or_a_stated_reason']
+caught   F12 links followed | 2 failed, e.g. ['test_F12_cache_keeps_truth_and_rejects_redirected_files[config0]']
+caught   F15 calendar not compared | 1 failed, e.g. ['test_F15_quality_decision_must_use_the_same_calendar']
+caught   F16 reversal excluded | 1 failed, e.g. ['test_F16_a_coherent_reversal_does_not_force_a_sale']
+caught   F17 split gap ignored | 1 failed, e.g. ['test_F17_dividend_after_a_split_without_a_bar']
+caught   accounting: average cost not split | 38 failed, e.g. ['test_removing_the_future_does_not_change_the_past[1]']
+caught   accounting: late dividend on current shares | 1 failed, e.g. ['test_F04_late_dividend_belongs_to_the_ex_date_holder']
+survivors: 0
+
+Independent mutations (WSL)
+execute at a later split-adjusted raw price using an unadjusted pending quantity - caught
+FAILED tests/unit/test_backtest.py::test_split_on_execution_day_scales_the_pending_order
+treat membership's inclusive ending date as exclusive in historical eligibility - caught
+FAILED tests/unit/test_quality.py::test_delisted_asset_stays_in_history_and_membership_is_point_in_time
+1 failed, 1 passed, 38 deselected in 0.82s
+remove nonempty synthetic truth verification - survived
+4 passed in 0.95s
+Independent truth fixture catches the surviving mutation.
