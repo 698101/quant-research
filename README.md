@@ -87,7 +87,8 @@ redistribution.
 
 ## Outstanding audit findings
 
-Full report: [docs/AUDIT_1A_131ed61.md](docs/AUDIT_1A_131ed61.md). "Criterion" refers to
+Full report: [docs/AUDIT_1A_131ed61.md](docs/AUDIT_1A_131ed61.md). It cites original commit hashes; [docs/HISTORY_MAP.md](docs/HISTORY_MAP.md)
+maps them to the published ones. "Criterion" refers to
 [docs/QUANT_MILESTONE_1.md](docs/QUANT_MILESTONE_1.md). **All 18 are open** in the published code.
 
 | ID | Severity | Criterion | Finding |
