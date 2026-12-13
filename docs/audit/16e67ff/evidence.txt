@@ -1,0 +1,61 @@
+Execution evidence for the review of 16e67ffa511f67431845872e808488c2dd24ac91, 2026-12-13. Clean git archive, synthetic data.
+
+== Full suite
+Windows, Python 3.13.0, pandas 3.1.1, numpy 2.5.4: 284 passed, 2 skipped, 3 warnings in 159.59s
+WSL, Python 3.14.4, pandas 2.3.3, numpy 2.3.5:     286 passed in 142.87s
+
+== review_cases.py, Windows
+N4 cost scenarios on Python 3.13.0 accepted
+N1 claim terminal NAV, rows = membership end 1..4, columns = last trade 1..4, correct 40 everywhere: [[40.0, 100.0, 100.0, 100.0], [100.0, 40.0, 100.0, 100.0], [100.0, 100.0, 40.0, 100.0], [100.0, 100.0, 100.0, 40.0]]
+N1 cash terminal NAV, rows = membership end 1..4, columns = last trade 1..4, correct 40 everywhere: [[40.0, 100.0, 100.0, 100.0], [100.0, 40.0, 100.0, 100.0], [100.0, 100.0, 40.0, 100.0], [100.0, 100.0, 100.0, 40.0]]
+N1 notice after / before the presumption: terminal NAV 100.0 / 40.0
+N1 encoding last_date = membership end instead: published bars after delisting require a distinct listing episode
+N1 ranking: X holds A 100.0 Y holds B 70.0 | correct 10 and 70
+N1 two estates claim terminal NAV 120.0 | correct 40
+N1 two estates cash terminal NAV 120.0 | correct 40
+N2 NAV with claim 100.0 live lot 50.0 | visible last close 5, 10 shares
+N3 cost report after one ordinary delisting: unresolved execution evidence: comparison refused
+N4 identity of one definition after being called: unchanged here, depends on how the module was loaded
+N4 numpy parameter: strategy state is not reproducible
+R01 delayed confirmation, volume 100 / 0: NAV [100.0, 100.0]
+R02 unpublished dividend and proceeds absent from every output
+R04 one reported share, one filled
+R05 mixed experiments and alternating factory refused; zero-cost drag 0
+R06 total return -40%, drawdown 100%, CAGR 0.6^(252/7)-1; Sortino -0.7071
+R07 evidence re-dated: ['log return 0.4054651081081644 > threshold 0.15', 'log return 0.22314355131420976 > threshold 0.15']
+R08 late $20 close: NAV [100.0, 100.0, 100.0, 200.0, 320.0, 320.0]
+
+== review_cases.py, WSL: lines that differ from Windows
+> N4 cost scenarios on Python 3.14.4 REFUSED: strategy is not reproducible: different definition or initial state
+> N4 identity of one definition after being called: changed
+
+== N4 with review_cases imported as a module (fresh process, n4_false_refusal first), both stacks
+N4 cost scenarios on Python 3.13.0 REFUSED: strategy is not reproducible: different definition or initial state
+N4 cost scenarios on Python 3.14.4 REFUSED: strategy is not reproducible: different definition or initial state
+N4 identity of one definition after being called: changed (both)
+
+== N1 grid on the previous revision 2a99480 (its default, unverified="cash")
+40 in all 16 cells
+
+== review_fuzz.py <start> <count>, Windows
+0 60: {'runs': 59, 'trades': 1404, 'reserved': 397, 'delisting_claim': 54, 'split': 290, 'dividend': 311, 'delisting': 81, 'decision': 235, 'ledger': 236, 'delisting_true_up': 22, 'base refused: estimated recovery already spent; use claims': 1, 'perturbed refused: estimated recovery already spent; use cl': 1}
+60 60: {'runs': 60, 'trades': 1451, 'reserved': 431, 'dividend': 353, 'split': 275, 'delisting': 89, 'decision': 240, 'ledger': 240, 'delisting_true_up': 24, 'delisting_claim': 44}
+120 60: {'runs': 60, 'trades': 1368, 'reserved': 408, 'split': 282, 'delisting': 86, 'dividend': 316, 'decision': 240, 'ledger': 240, 'delisting_claim': 49, 'delisting_true_up': 28}
+180 60: {'runs': 60, 'trades': 1446, 'reserved': 419, 'split': 292, 'dividend': 329, 'delisting': 90, 'decision': 240, 'ledger': 240, 'delisting_true_up': 21, 'delisting_claim': 48}
+== review_fuzz.py 1000 20, WSL
+{'runs': 20, 'trades': 419, 'reserved': 135, 'split': 97, 'dividend': 107, 'decision': 80, 'ledger': 80, 'delisting_claim': 21, 'delisting': 26, 'delisting_true_up': 8}
+A failure would add a key beginning with LEAK or LEDGER. None occurred. The generator gives verified rows the same date as
+the membership end, so it does not cover N1.
+Positive control, engine without the pre-confirmation book, seeds 0 to 3: 'LEAK context': 2
+
+== Further random checks, Windows
+Records published after the final evidence deadline present or removed: 38 markets, 0 differences in any table, assumption or flag
+Active series findings with their detail, full history against records published by t: 120 comparisons, 0 differences
+Reservation effect, 20 markets, bars published 1h after the close, decision lag 0 against 2h:
+  daily rotation  mean exposure 0.977 / 0.979, trades 600 / 996;  constant weights 0.959 / 0.960, trades 635 / 1333
+
+== Selected shipped mutations, WSL: 6 8 12 17 26 27 28 29 30 31 32 34 37 40
+14 of 14 caught
+
+== docs/verify_round2.py, Windows against WSL: maximum relative error
+price 1.521e-14, actions 1.232e-14, NAV 8.882e-16; dates, symbols, volumes, publication times and quantities equal
