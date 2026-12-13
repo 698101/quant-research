@@ -35,7 +35,8 @@ Claude will independently review the corrected development branch. Milestone 1B 
 | Recovery and marks | Episode rights, claim default, legacy true-ups, visible terminal items and delayed marks implemented. |
 | Execution, identity, metrics, evidence | Liquidity bound, comparison exclusions, deterministic replays, downside scaling and evidence epochs implemented. |
 | Platform checks | WSL 286 passed. Windows 284 passed, 2 link skips. Paired 4,304-bar fixture and 125-session NAV passed. |
-| Outstanding | Finish mutation review, release notes, security review and publication. Independent review then required. |
+| Mutation checks | 40/40 detected on WSL. See [evidence](round2_mutations.txt). |
+| Outstanding | Claude independent assessment of the published development revision. [Review brief](CLAUDE_REREVIEW_1A.md) and [matrix](REMEDIATION_1A_2a99480.md). |
 
 ## Founder decisions
 

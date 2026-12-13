@@ -4,10 +4,9 @@ Research-only quantitative pipeline in Python: point-in-time market data, data-q
 with realistic costs, and performance metrics. It is the foundation of a planned AI-driven systematic research
 platform ("AI hedge fund").
 
-> **Status: not approved for research use.** The independent audit of Milestone 1A returned **NO-GO / NOT APPROVED**
-> with 18 confirmed findings (1 critical, 9 high). All 18 have been corrected by the implementer, but the corrections
-> have **not been independently reviewed yet**. Do not use results from this code to rank strategies or to make
-> investment decisions. There is no strategy, no broker connection and no live trading here. All data is synthetic.
+> **Milestone 1A remains NOT APPROVED.** The independent re-review of `2a99480` returned NO-GO.
+> Round two awaits independent validation by Claude. Milestone 1B and strategy rankings remain frozen.
+> [Re-review](docs/REAUDIT_1A_2a99480.md) · [Round two corrections](docs/REMEDIATION_1A_2a99480.md)
 
 ## Vision
 
@@ -84,7 +83,7 @@ python -m pytest -q
 ```
 
 No API key, account, paid service or market data is needed. The code is tested with Python 3.13, pandas
-3.1, numpy 2.5 on Windows and Python 3.14, pandas 2.3, numpy 2.3 on Ubuntu (WSL). The current 267 tests pass on both
+3.1, numpy 2.5 on Windows and Python 3.14, pandas 2.3, numpy 2.3 on Ubuntu (WSL). The current 286 tests run on both
 (two are skipped on Windows without permission to create links). Code must keep working on pandas 2.3 and 3.x. Passing
 tests did not prevent the audit findings below.
 
@@ -95,8 +94,7 @@ redistribution.
 
 Full report: [docs/AUDIT_1A_131ed61.md](docs/AUDIT_1A_131ed61.md). It cites original commit hashes; [docs/HISTORY_MAP.md](docs/HISTORY_MAP.md)
 maps them to the published ones. "Criterion" refers to
-[docs/QUANT_MILESTONE_1.md](docs/QUANT_MILESTONE_1.md). **All 18 are corrected but not yet
-independently confirmed**: see [docs/REMEDIATION_1A_131ed61.md](docs/REMEDIATION_1A_131ed61.md) for corrections and limits.
+[docs/QUANT_MILESTONE_1.md](docs/QUANT_MILESTONE_1.md). Eleven original findings were closed and seven were partially resolved at the last independent review.
 
 | ID | Severity | Criterion | Finding |
 |---|---|---|---|
@@ -124,9 +122,8 @@ done; see [docs/PROGRESS.md](docs/PROGRESS.md) for useful work in the meantime.
 
 ## How Claude and Codex are used
 
-- **Claude Code** writes most of the implementation, tests and documentation, supervised by the owner.
-- **Codex** is the independent auditor. It tries to break the result with its own fixtures and does not review code it
-  wrote. Its report and evidence are committed unmodified.
+- **Codex** independently reviewed the first two revisions and implemented the second remediation round.
+- **Claude** is the designated independent reviewer for round two.
 - The **owner** approves scope, merges and every step to the next milestone. No AI agent approves its own work.
 - You need neither tool to contribute. If you use one, say so in the pull request; the same review rules apply.
 

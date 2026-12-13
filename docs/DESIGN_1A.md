@@ -8,14 +8,51 @@ not extend it.
 `REMEDIATION_1A_131ed61.md`. Corrected behaviour is described here directly, and the section "Information boundaries" states
 the invariants that tie it together.
 
+## Round two temporal model
+
+The accounting book reconstructs economic events for each session using a bounded reconciliation window.
+The decision book takes the last confirmed batch plus known opening flows. Daily evidence can resolve the
+economic book after the callback timestamp. Each decision uses the confirmed copy captured before
+reconciliation when the batch remains unresolved. This is a daily event sequence with at most one outstanding
+batch per decision. It requires no intraday order book.
+
+| Clock | Rule |
+|---|---|
+| Economic event | Splits adjust live quantity, pending target and prior-volume reference at the open. Cash dividends use the prior holder in the ex-date basis. |
+| Publication | UTC instants are inclusive. A late split affecting a position or order invalidates the run once observed. A delayed dividend retains ex-date shares and reference. |
+| Recognition | Apply splits, due dividends and verified settlements in that order at the open. A verified negative cash correction that cannot be funded stops the run. |
+| Decision and submission | Close plus lag, strictly before the next open. Capture prices, eligible set, positions, confirmed cash, reservations, rights, target vector and executable intentions in `snapshots`. Submit at the decision timestamp. |
+| Execution | Next raw open or close, with one net order per instrument. Sells fund buys within that batch. Daily evidence tests physical feasibility. |
+| Confirmation | A batch confirms at the latest participating bar publication, capped at the next open. Unavailable legs expire then. The whole cash-linked batch is atomic. Orders, trades and events carry `confirmed_at`. |
+| Valuation | Close economic holdings and cash reconcile through the following open. Adopt late coherent closes prospectively and only if newer than the existing mark. Translate through known splits. |
+
+Pending buys reserve the full confirmed balance against gaps and fees. Spendable cash is `cash - reserved_cash`.
+Pending symbols cannot be targeted again until resolved. Blocked target requests remain visible in the snapshot.
+An unconfirmed sale contributes no cash. The ex-post decision to presume delisting also waits for the evidence
+deadline. Even a legacy estimate cannot fund trades in the session that established the presumption.
+
+Use stable instrument keys in the symbol column. Each terminal lot is identified by instrument and inclusive last
+session. An interval start after that date establishes a distinct listing for verified proceeds. A presumption
+detaches the entire live lot into a right with fixed shares, estimate, original basis and mark source. A new
+listing may trade while several earlier claims remain. Resumed data alone cannot reverse an estimate.
+For an index exit followed by continuous trading the live position follows the ordinary eligibility policy.
+Supply separate instrument keys for unrelated securities sharing a ticker. Use one verified row per estate.
+Duplicate settlement rows and contradictory same-listing coverage fail closed. Explicit-only mode requires
+resolution before carrying an ambiguous live lot through re-entry.
+
+Claim valuation adds q × estimate to holdings and q × (estimate − basis) to unrealised P&L. On verification,
+remove the claim, credit q × proceeds and realise q × (proceeds − basis). Legacy cash mode books the estimate
+at presumption and subsequently adds q × (proceeds − estimate) to cash and realised P&L. Claims never receive
+new listing actions. Use status and last_session to separate claim marks from live marks for the same symbol.
+
 ## Information boundaries
 1. **Decisions.** Everything used at `decision_time` was published by then: bars, actions, quality findings, proceeds.
 2. **Ledger.** Fills, cash, positions, marks and settlements of session i depend only on records published by the open of
    session i+1, the session's *evidence deadline*. A daily bar appears after its session, so the fill at an open can be
    confirmed only afterwards. Nothing published after the deadline can create, cancel or reprice it.
 3. **Quality.** The findings active at t on the full history equal those computed from the records published by t.
-4. **Replay.** `qr.backtest.invariance.check_prefix_invariance` tests 1 to 3 for any strategy: it reruns on truncated data
-   and requires an identical past. Use it on every strategy before trusting a result.
+4. **Replay.** `qr.backtest.invariance.check_prefix_invariance` tests 1 to 3 for any strategy: it preserves the session horizon and reruns independently at the decision and next-open cutoffs.
+   It compares snapshots and ledger tables. A diagnostic available only to the caller is outside callback replay. Use it on every strategy before trusting a result.
 
 **What this does and does not protect against.** A callable strategy gets detached copies of the visible records and no
 reference to the dataset, so it cannot read the future *by accident*. This is not a sandbox. Python code in the same
@@ -148,7 +185,7 @@ effective dates. Delistings without `available_at` are assumed known at the sett
     Logical fingerprints and file hashes therefore differ across the two environments.
   - Within one environment the output is byte-identical.
   - Cross-environment equivalence is checked with `compare_logical(rtol=1e-12)` and a golden-value test.
-  - **Proposed A7 contract, to be ratified by the owner:** byte-identical results within one pinned environment, 1e-12
+  - **Owner-approved A7 contract:** byte-identical results within one pinned environment, 1e-12
     relative tolerance across environments, and one archived dataset (compared by fingerprint) for all strategy comparisons.
 
 ## Data quality engine (task 3)
@@ -250,7 +287,9 @@ effective dates. Delistings without `available_at` are assumed known at the sett
     deadline, finite positive OHLC, low <= open and close <= high, and volume > 0. Otherwise the order stays `unfilled`
     with the reason. No quality policy can override this, so flagging a defect never makes it tradable.
   - A coherent but suspicious price remains executable and is reported by the quality engine.
-  - A fill above the session's whole reported volume is kept and disclosed as an assumption. Set `participation_cap`.
+  - The single net order shares one daily volume budget across exit and target instructions. Reject duplicate target
+    symbols. Clip the fill to reported volume in lots after the decision-based cap. A reliable zero means no trade.
+    Missing or contradictory evidence sets `execution_uncertain` and excludes the diagnostic run from cost comparisons.
   - **Marks** need a published, coherent bar; zero volume is acceptable. Otherwise the last mark is kept and is `stale`.
 - **Order handling.**
   - Sells execute before buys, symbols in sorted order.
@@ -268,11 +307,12 @@ effective dates. Delistings without `available_at` are assumed known at the sett
   - `run_cost_scenarios` runs 0×, 1×, 2× and 3× as independent full simulations from the initial cash.
     - It takes a target frame or `strategy_factory(seed)`, which must build a new strategy for each scenario with the same
       seed. A strategy instance is refused, and so is a factory that returns the same instance twice.
-    - The first scenario is simulated again at the end with another new strategy and must reproduce exactly. This detects
-      state shared through classes, globals or files, and unseeded randomness, unless it leaves that scenario unchanged.
-    - `BacktestResult.identity` holds digests of data, calendar, quality decision, delistings, configuration and targets.
-      Reports refuse scenarios that differ in anything but the cost multiplier, and results of a bare strategy instance.
-      A factory is identified by name and seed, so two different factories with one name are not told apart.
+    - Hash factory and callback code, initial parameters, defaults, closure cells, supported generator state and seed.
+      Replay every callable scenario in reverse order and require equal paths for zero fees. Reject unsupported state.
+      Callable comparisons require one shared in-memory experiment token, even for identical digests.
+      The token stays outside deterministic tables. A report cannot mix separately reconstructed callable batches.
+      Data, calendar, quality policy, delistings and non-cost configuration must also match.
+      The Python code digest is local to the pinned stack. Trusted callbacks must avoid mutable shared dependencies.
   - `cost_addback_value` = net value + cumulative costs. This is accounting attribution, not a cost-free
     portfolio. The gross portfolio is the 0× simulation (see "Performance metrics").
 - **Amended in task 5.** `gross_value` was renamed `cost_addback_value`, and the misleading `gross_return` was
@@ -300,12 +340,12 @@ effective dates. Delistings without `available_at` are assumed known at the sett
   - Bars that continue after the membership end mean an index exit: the position is sold as ineligible.
   - **Proceeds** are verified proceeds once known. Until then `DelistingPolicy` gives an *estimate*:
     - `last_close` (the frozen-spec default) or `recovery` with a fraction, where 0 is a total loss;
-    - `unverified="cash"` (the frozen-spec convention) books the estimate as cash. `"claim"` keeps it apart in
-      `delisted_claims`: valued, but neither spendable nor tradable until proceeds are verified. Prefer `"claim"` for research.
+    - `unverified="cash"` (legacy opt-in) books the estimate as cash. `"claim"` keeps it apart in
+      `delisted_claims`: valued, but neither spendable nor tradable until proceeds are verified. The founder selected `"claim"` as the default.
     - Verified proceeds that arrive after an estimate was booked are applied as `delisting_true_up`. The run stops if the
       difference has already been spent.
   - The strategy cannot exit earlier on knowledge of the delisting.
-  - **End of sample:** pending settlements, unannounced dividends, claims and positions whose membership has just ended are
+  - **End of sample:** known pending settlements, announced unpaid dividends, claims, cash estimates and positions whose membership has just ended are
     listed in `BacktestResult.unsettled`, and the terminal value is flagged.
   - Without any delisting information, a symbol whose bars stop stays at its last mark, flagged as stale.
 - **Quality integration.**
@@ -373,7 +413,10 @@ effective dates. Delistings without `available_at` are assumed known at the sett
   large finite values do not overflow. Period returns outside the floating-point range raise.
   A dispersion of at most 1e-12 per period counts as zero, because rounding makes constant returns differ slightly.
 - **Complete loss.** Total return and CAGR are −1 and the maximum drawdown is 1. Return statistics use the periods
-  up to and including the loss, because later returns are 0/0.
+  up to and including the first zero. Engine reports and `compute_metrics(..., allow_recovery=True)` accept
+  subsequent recoveries. Periods based on a zero denominator are undefined. Return statistics, turnover and
+  exposure summaries stop at the first zero, while total return, CAGR and drawdowns use the full path.
+  Standalone input defaults to strict permanent ruin. Downside dispersion scales by maximum shortfall before squaring.
 - **Invalid input raises `MetricsInputError`.** This covers missing or non-finite observations, negative values,
   returns below −100%, unordered dates, misaligned rate series, and values that recover from zero. With `calendar=`,
   a dropped session also raises. Without it, a sample of 90 days or more whose average frequency differs from P by
@@ -394,7 +437,7 @@ effective dates. Delistings without `available_at` are assumed known at the sett
   quality report.
 - Strategies run in-process: accidental look-ahead is prevented, deliberate evasion is not (see "Information boundaries").
 - A daily bar confirms a fill only after the session. Fills at the open therefore use knowledge of the whole session to
-  decide that a trade was *impossible*, never to choose or price it.
+  bound the feasible quantity. Daily volume cannot establish opening auction liquidity.
 - Quality checks are daily-bar heuristics. A defect that looks like ordinary market behaviour (for example a
   small wrong price inside the jump threshold) cannot be detected. Thresholds are configurable and documented,
   not calibrated to a specific market.
@@ -405,7 +448,7 @@ effective dates. Delistings without `available_at` are assumed known at the sett
   - Integer lots by default. There is no cash in lieu for fractional shares created by splits.
   - Verified delisting proceeds are credited at the settlement open, although in reality they may arrive later.
   - Unfilled remainders are not carried over.
-  - Positions with no price available at decision time are left out of V_dec, and this is flagged.
+  - Positions with no price available at decision time are omitted from V_dec. Inspect the recorded price set.
 - **Metrics scope:**
   - Flat sessions before the first trade count as observations. They pull volatility, exposure and CAGR towards zero, so
     strategies with different warm-up periods should be compared over the same active window.
