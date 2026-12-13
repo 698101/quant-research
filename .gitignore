@@ -1,0 +1,44 @@
+# orchestrator state and owner attestations (never commit)
+.orch/
+# owner-supplied market data and local caches
+data/raw/
+data/cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# credentials and private local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+auth.json
+.credentials.json
+credentials*
+secrets*
+local.toml
+.claude/
+.codex/
+.codex-orch/
+
+# datasets, databases and generated artifacts
+/data/
+*.parquet
+*.db
+*.db-*
+*.sqlite*
+*.log
+.dev-artifacts/
+*.stackdump
+
+# environments and editors
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.idea/
+.vscode/
